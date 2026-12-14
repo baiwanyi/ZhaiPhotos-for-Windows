@@ -8,7 +8,7 @@
  *          进度通过 IProgress 回到 UI 线程更新计数与文案；
  *          元数据回填走 MediaMetadataBackfillService，与扫描的进度体系相互独立。
  * 关键约束：扫描期间禁止再次启动扫描，否则两个任务会同时写入同一批路径；
- *          移除扫描源时必须同步清理其下的索引条目，否则会留下无法访问却又可见的僵尸记录；
+ *          移除扫描源时必须同步清理其下的索引条目与缩略图缓存，否则会留下僵尸记录与空占 LRU 配额的孤儿条目；
  *          路径来自用户选择，入库前必须经 PathGuard 规范化，保证与索引时的前缀一致；
  *          目录总量在枚举完成前不可知，进度只上报累计值，界面按不确定进度条呈现；
  *          回填结果不影响索引成败，故不纳入扫描的状态流转与错误处理，只作静默后台推进。
@@ -41,6 +41,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     private readonly MediaMetadataBackfillService _metadataBackfill;
     private readonly ISettingsService _settings;
     private readonly IMusicLibraryService _musicLibrary;
+    private readonly IThumbnailService _thumbnails;
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly Func<WebAccessServer> _webServerFactory;
     private WebAccessServer? _webServer;
@@ -149,6 +150,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         MediaMetadataBackfillService metadataBackfill,
         ISettingsService settings,
         IMusicLibraryService musicLibrary,
+        IThumbnailService thumbnails,
         Func<WebAccessServer> webServerFactory,
         DispatcherQueue? dispatcherQueue = null)
     {
@@ -158,6 +160,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         ArgumentNullException.ThrowIfNull(metadataBackfill);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(musicLibrary);
+        ArgumentNullException.ThrowIfNull(thumbnails);
 
         _libraryFolders = libraryFolders;
         _mediaItems = mediaItems;
@@ -165,6 +168,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         _metadataBackfill = metadataBackfill;
         _settings = settings;
         _musicLibrary = musicLibrary;
+        _thumbnails = thumbnails;
         _webServerFactory = webServerFactory;
         _dispatcherQueue = dispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
 
@@ -719,7 +723,9 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         if (stalePaths.Count > 0)
         {
+            var stalePairs = await _mediaItems.GetIdPathPairsByPathsAsync(stalePaths);
             await _mediaItems.DeleteByPathsAsync(stalePaths);
+            await InvalidateThumbnailsAsync(stalePaths, stalePairs);
         }
 
         await _libraryFolders.RemoveAsync(row.Folder.Id);
@@ -953,7 +959,9 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         if (stalePaths.Count > 0)
         {
+            var stalePairs = await _mediaItems.GetIdPathPairsByPathsAsync(stalePaths);
             await _mediaItems.DeleteByPathsAsync(stalePaths);
+            await InvalidateThumbnailsAsync(stalePaths, stalePairs);
         }
 
         await _libraryFolders.RemoveAsync(row.Folder.Id);
@@ -962,6 +970,23 @@ public sealed partial class SettingsViewModel : ObservableObject
         StatusText = $"已移除扫描源并清理 {stalePaths.Count} 条索引";
         return stalePaths.Count;
     }
+
+    /// <summary>批量清理指定媒体的内存位图与磁盘缩略图条目。</summary>
+    /// <param name="paths">源媒体文件完整路径。</param>
+    /// <param name="pairs">删除索引前查得的主键与路径配对。</param>
+    /// <remarks>逐条 Invalidate 含同步文件删除，大目录放线程池避免阻塞界面；不接受取消令牌，与索引清理同属必须完成的收尾。主键映射查不到时按 0 走路径键。</remarks>
+    private Task InvalidateThumbnailsAsync(
+        IReadOnlyList<string> paths,
+        IReadOnlyList<(long Id, string Path)> pairs) =>
+        Task.Run(() =>
+        {
+            var idsByPath = pairs.ToDictionary(pair => pair.Path, pair => pair.Id, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var path in paths)
+            {
+                _thumbnails.Invalidate(idsByPath.TryGetValue(path, out var id) ? id : 0, path);
+            }
+        }, CancellationToken.None);
 
     /// <summary>对全部启用的扫描源执行索引扫描。</summary>
     [RelayCommand(CanExecute = nameof(CanStartIndexing))]

@@ -1,11 +1,11 @@
 /**
  * 图库页视图模型——删除链路（partial）。
- * 职责：把条目对应的磁盘文件逐个移入回收站，经通知条展示进度与结果，并同步收缩集合与索引；
+ * 职责：把条目对应的磁盘文件逐个移入回收站，经通知条展示进度与结果，并同步收缩集合、索引与缩略图缓存；
  *      回收站操作经注入的 IRecycleBinService 执行，删除链路因此可离线单元测试。
  * 复用约定：进度/结果通知条复用删除专用的 ObservableProperty 与 IUiDispatcherTimer；
- *          索引清理复用 IMediaItemRepository.DeleteByPathsAsync。
+ *          索引清理复用 IMediaItemRepository.DeleteByPathsAsync，缓存清理复用 IThumbnailService.Invalidate。
  * 关键约束：置位与复位 IsDeleteInProgress 之间任何一环抛异常都必须复位（否则守卫令此后
- *          所有删除静默失效）；索引清理不接受取消令牌——文件已进回收站，中断会留幽灵条目；
+ *          所有删除静默失效）；索引与缓存清理不接受取消令牌——文件已进回收站，中断会留幽灵条目；
  *          删除期间取消属正常路径，已删部分保留。
  */
 
@@ -114,6 +114,7 @@ public sealed partial class GalleryViewModel
         CancellationToken token)
     {
         var deletedPaths = new List<string>(targets.Count);
+        var deletedMedia = new List<(long Id, string Path)>(targets.Count);
         var deleted = 0;
         var failed = 0;
         var cancelled = false;
@@ -144,6 +145,7 @@ public sealed partial class GalleryViewModel
             {
                 deleted++;
                 deletedPaths.Add(item.Item.Path);
+                deletedMedia.Add((item.Item.Id, item.Item.Path));
 
                 // 先取消在途解码再移除：条目一旦离开集合，解码任务无从取消，会白占信号量槽位。
                 // 绑定属性的赋值统一入 UI 队列：EnqueueAsync 的延续落在线程池线程（见 ExecuteLoadAsync）。
@@ -171,6 +173,16 @@ public sealed partial class GalleryViewModel
             // 索引清理不接受取消令牌：文件已移入回收站，此刻中断会留下指向已删文件的
             // 幽灵条目，后续浏览与统计都会错——宁可多花一次写库也必须完成。
             await _mediaItems.DeleteByPathsAsync(deletedPaths, CancellationToken.None);
+
+            // 缩略图缓存随文件一并失效：源文件已进回收站，残留条目只会空占 2GB LRU 配额。
+            // 逐条 Invalidate 含同步文件删除，放线程池避免批量删除时阻塞界面。
+            await Task.Run(() =>
+            {
+                foreach (var (id, path) in deletedMedia)
+                {
+                    _thumbnails.Invalidate(id, path);
+                }
+            }, CancellationToken.None);
 
             if (SelectedItem is not null && deletedPaths.Contains(SelectedItem.Item.Path))
             {

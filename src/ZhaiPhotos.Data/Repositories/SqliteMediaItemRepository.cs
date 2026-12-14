@@ -228,6 +228,42 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        if (paths.Count == 0)
+        {
+            return [];
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        var pairs = new List<(long Id, string Path)>(paths.Count);
+
+        foreach (var chunk in paths.Chunk(MaxItemsPerBatch))
+        {
+            var names = SqliteInClause.Build(chunk.Length);
+
+            using var command = connection.CreateCommand();
+            command.CommandText = $"SELECT id, path FROM media_items WHERE path IN ({names});";
+            SqliteInClause.Bind(command.Parameters, chunk);
+
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                pairs.Add((reader.GetInt64(0), reader.GetString(1)));
+            }
+        }
+
+        return pairs;
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<MediaItem>> QueryAsync(
         MediaQuery query,
         CancellationToken cancellationToken = default)

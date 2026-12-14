@@ -47,6 +47,14 @@ public interface IMediaItemRepository
     /// <param name="cancellationToken">取消令牌。</param>
     Task DeleteByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default);
 
+    /// <summary>按完整路径批量查询条目主键。</summary>
+    /// <param name="paths">待查询的文件路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>命中的 (主键, 路径) 对；不存在的路径不返回。</returns>
+    Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken = default);
+
     /// <summary>按主键批量删除条目。</summary>
     /// <param name="ids">待删除条目的主键。</param>
     /// <param name="cancellationToken">取消令牌。</param>

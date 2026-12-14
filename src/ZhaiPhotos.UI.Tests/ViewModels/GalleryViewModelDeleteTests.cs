@@ -59,6 +59,11 @@ public sealed class GalleryViewModelDeleteTests
             return Task.CompletedTask;
         }
 
+        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(long Id, string Path)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path))]);
+
         public Task DeleteByIdsAsync(IReadOnlyList<long> ids, CancellationToken cancellationToken = default)
         {
             Items.RemoveAll(i => ids.Contains(i.Id));
@@ -143,21 +148,24 @@ public sealed class GalleryViewModelDeleteTests
                 new Dictionary<long, IReadOnlyList<long>>());
     }
 
-    /// <summary>缩略图服务桩：无位图产物，仅承载接口依赖。</summary>
+    /// <summary>缩略图服务桩：无位图产物，记录被清理的缓存路径。</summary>
     private sealed class StubThumbnailService : IThumbnailService
     {
         // 本文件不含淘汰链路用例：显式空访问器避免 CS0067 未使用事件告警。
         public event Action<string>? ThumbnailEvicted { add { } remove { } }
 
+        public List<(long Id, string Path)> InvalidatedPaths { get; } = [];
+
         public double RasterizationScale { get; set; } = 1.0;
 
         public Task<Microsoft.UI.Xaml.Media.Imaging.BitmapImage?> GetThumbnailAsync(
-            string path, int size, CancellationToken cancellationToken = default) =>
+            long mediaId, string path, int size, bool highPriority = false,
+            CancellationToken cancellationToken = default) =>
             Task.FromResult<Microsoft.UI.Xaml.Media.Imaging.BitmapImage?>(null);
 
         public void Release(string path) { }
 
-        public void Invalidate(string path) { }
+        public void Invalidate(long mediaId, string path) => InvalidatedPaths.Add((mediaId, path));
 
         public Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default) =>
@@ -313,5 +321,31 @@ public sealed class GalleryViewModelDeleteTests
         await viewModel.DeleteFilesAsync([viewModel.Items[0]]);
 
         Assert.Null(viewModel.SelectedItem);
+    }
+
+    [Fact]
+    public async Task DeleteFilesAsync_成功删除_清理对应缩略图缓存()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        var thumbnails = new StubThumbnailService();
+        var viewModel = new GalleryViewModel(
+            repository,
+            new StubFavoriteGroupRepository(),
+            thumbnails,
+            new ScriptedRecycleBin(true, true),
+            new InlineDispatcherQueue());
+
+        repository.Items.AddRange(Enumerable.Range(1, 5).Select(CreateMedia));
+        await viewModel.ReloadAsync();
+
+        var targets = viewModel.Items.Take(2).ToList();
+        var expected = targets
+            .Select(i => (i.Item.Id, i.Item.Path))
+            .OrderBy(pair => pair.Path)
+            .ToList();
+
+        await viewModel.DeleteFilesAsync(targets);
+
+        Assert.Equal(expected, thumbnails.InvalidatedPaths.OrderBy(pair => pair.Path));
     }
 }

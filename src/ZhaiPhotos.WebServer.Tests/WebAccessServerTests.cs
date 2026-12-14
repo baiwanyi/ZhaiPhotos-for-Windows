@@ -920,6 +920,10 @@ public sealed class WebAccessServerTests
             IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
+        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(long Id, string Path)>>([]);
+
         public Task DeleteByIdsAsync(
             IReadOnlyList<long> ids, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
