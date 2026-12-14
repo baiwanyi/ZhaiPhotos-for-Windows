@@ -1,26 +1,19 @@
 /**
  * 缩略图展示控件（图库条目）。
- * 职责：按加载状态在骨架屏、缩略图、错误占位之间切换，并在缩略图真正可绘制时切到图片终态。
+ * 职责：按加载状态在骨架屏、缩略图、错误占位之间切换。
  * 复用约定：默认模板与视觉状态定义在同目录的 ThumbnailPresenter.xaml，由 App.xaml 合并为全局
  *          隐式样式；状态由 MediaItemViewModel 写入，本控件只读、不自行发起任何加载。
  * 关键约束：
- *   1. 模板中 ImageLayer（Border+ImageBrush）与探针 Image 的 Source **不可用 {TemplateBinding}**
- *      ——它是一次性求值，模板应用时缩略图尚未到位（Source 为 null），此后 Source 变更不会同步。
+ *   1. 模板中 ImageLayer（Border+ImageBrush）的 Source **不可用 {TemplateBinding}**——它是
+ *      一次性求值，模板应用时缩略图尚未到位（Source 为 null），此后 Source 变更不会同步。
  *      缩略图是异步到达的，必须由代码在 Source 变更回调里写入（ApplyImageSource）。
- *   2. **切到图片终值的时机必须以探针 Image 的 ImageOpened 为门闩**：ImageBrush 本身没有
- *      「内容可绘制」信号，BitmapImage.PixelWidth/ImageOpened 又只表示 CPU 解码完成
- *      （且服务层返回的位图早已解码、位图级事件已错过），纹理上传到 GPU 在其后异步进行——
- *      提前切终值会让图片在就绪瞬间突现 = 闪。探针与 ImageBrush 共享同一 BitmapImage
- *      （纹理只解码一次），Image 控件的 ImageOpened 是控件级事件，无论位图是否已缓存
- *      都会在可渲染时触发——信号源必须取控件级而非位图级。
- *      探针 ImageOpened 后还需再等一渲染帧：共享同一 BitmapImage 的 ImageBrush
- *      纹理上传可能比探针晚一帧。
- *   3. 虚拟化容器回收**不会重新应用模板**：Unloaded 停靠 Inactive 并复位挂起标记，
- *      滚回时由 Loaded 事件按 State 恢复终值；容器被复用到别的条目时，须在
- *      DataContextChanged 里清除跃迁记录与挂起标记，否则新条目会被误判为「骨架 → 图片」。
- *   4. 跃迁判据是「上一次状态为 Loading」：写在 VisualState.Storyboard 里无法区分跃迁与
- *      状态未变的重复应用（升级加载完成会重播），用 VisualStateGroup.Transitions 则会被
- *      先应用的 Setters 抢先一帧。终值一律由 Setters 保证。
+ *   2. 切到图片终值不做任何门闩：State=Loaded 时位图已在服务层 await SetSourceAsync 完成后
+ *      才赋值，必然可绘制，直接 GoToState(Loaded) 即可。曾用探针 Image 的 ImageOpened 作门闩，
+ *      但虚拟化容器复用时该事件对内存缓存里已解码的同一 BitmapImage 不再触发，门闩永不结算，
+ *      表现为二次打开目录全骨架、滚动后重新 realize 才出图。
+ *   3. 虚拟化容器回收**不会重新应用模板**：Unloaded 停靠 Inactive，滚回时由 Loaded 事件按
+ *      State 恢复终值；容器被复用到别的条目时由 DataContextChanged 清除跃迁记录。
+ *   4. 视觉终值一律由状态的 Setters 保证，是唯一权威；重复应用同一状态不会有副作用。
  *   5. 占位层承载「失败」与「缺失」两种语义（后者为文件不存在）：二者共用 Failed 视觉状态，
  *      差异只在文本。FailedTitle / FailedDetail 同样**不可用 {TemplateBinding}**，
  *      理由与第 1 条相同；字号与最大行数按容器短边调整以适配 128 / 256 / 512 三档格子。
@@ -43,9 +36,6 @@ public sealed class ThumbnailPresenter : Control
 
     /// <summary>模板中骨架层的元素名，须与 ThumbnailPresenter.xaml 中的 x:Name 一致。</summary>
     private const string SkeletonLayerName = "SkeletonLayer";
-
-    /// <summary>模板中透明探针的元素名，须与 ThumbnailPresenter.xaml 中的 x:Name 一致。</summary>
-    private const string ImageProbeName = "ImageProbe";
 
     /// <summary>模板中占位层图标、标题与详情的元素名，须与 ThumbnailPresenter.xaml 中的 x:Name 一致。</summary>
     private const string FailedIconName = "FailedIcon";
@@ -114,7 +104,6 @@ public sealed class ThumbnailPresenter : Control
         new PropertyMetadata(string.Empty, OnFailedTextChanged));
 
     private Border? _imageLayer;
-    private Image? _imageProbe;
     private Border? _skeletonLayer;
     private FontIcon? _failedIcon;
     private TextBlock? _failedTitleText;
@@ -123,11 +112,7 @@ public sealed class ThumbnailPresenter : Control
     /// <summary>上次已应用的状态，用于区分「状态跃迁」与「状态未变的重复应用」。</summary>
     private ThumbnailLoadState? _appliedState;
 
-    /// <summary>骨架 → 图片跃迁已发生、正在等待 ImageOpened 的挂起标记。</summary>
-    private bool _pendingFadeIn;
 
-    /// <summary>当前 Source 是否已触发 ImageOpened（内容可绘制）。每次换源后重置。</summary>
-    private bool _imageOpened;
 
     /// <summary>初始化缩略图展示控件。</summary>
     public ThumbnailPresenter()
@@ -205,18 +190,10 @@ public sealed class ThumbnailPresenter : Control
 
         // 绑定在模板应用前就已写入 State 与 Source，此处补一次同步，否则首帧会停在 Loading 且不显示图片。
         _imageLayer = GetTemplateChild(ImageLayerName) as Border;
-        _imageProbe = GetTemplateChild(ImageProbeName) as Image;
         _skeletonLayer = GetTemplateChild(SkeletonLayerName) as Border;
         _failedIcon = GetTemplateChild(FailedIconName) as FontIcon;
         _failedTitleText = GetTemplateChild(FailedTitleTextName) as TextBlock;
         _failedDetailText = GetTemplateChild(FailedDetailTextName) as TextBlock;
-
-        if (_imageProbe is not null)
-        {
-            // 探针仅用于拿 ImageOpened 信号，其加载流程与 Opacity 无关。
-            _imageProbe.ImageOpened += OnImageOpened;
-            _imageProbe.ImageFailed += OnImageFailed;
-        }
 
         ApplyStretch();
         ApplyImageSource();
@@ -233,47 +210,17 @@ public sealed class ThumbnailPresenter : Control
         }
     }
 
-    /// <summary>把缩略图同步写入显示层（ImageBrush）与信号探针（Image）。</summary>
+    /// <summary>把缩略图写入显示层的 ImageBrush。</summary>
     /// <remarks>
-    /// 模板不能用 TemplateBinding 绑定该属性，原因见文件头。
-    /// 两个渲染路径共享同一 BitmapImage，纹理只解码一次；探针的 ImageOpened
-    /// 是「内容可绘制」的可靠信号，见 OnImageOpened。
+    /// 模板不能用 TemplateBinding 绑定该属性，原因见文件头。State=Loaded 时位图已在服务层
+    /// await SetSourceAsync 完成后才赋值，必然可绘制，无需再以探针 ImageOpened 作门闩。
     /// </remarks>
     private void ApplyImageSource()
     {
-        // 换源后旧图的 ImageOpened 状态作废，等待新图触发 ImageOpened。
-        _imageOpened = false;
-
         if (_imageLayer?.Background is ImageBrush brush)
         {
             brush.ImageSource = Source;
         }
-
-        if (_imageProbe is not null)
-        {
-            _imageProbe.Source = Source;
-        }
-    }
-
-    private void OnImageOpened(object sender, RoutedEventArgs e)
-    {
-        // 探针 Image 的控件级「内容可绘制」信号：纹理已就绪，此时才可切换终值。
-        // 无论位图是否已缓存，Image 控件每次设置 Source 后都会触发本事件。
-        _imageOpened = true;
-
-        // 若骨架→图片跃迁已挂起，此刻补齐切换。
-        if (_pendingFadeIn)
-        {
-            _pendingFadeIn = false;
-            ShowLoadedState();
-        }
-    }
-
-    private void OnImageFailed(object sender, ExceptionRoutedEventArgs e)
-    {
-        // 解码失败由 VM 侧置 State=Failed（Source 会置 null）驱动错误占位。
-        // 此处仅清掉可能残留的挂起标记，避免等不到 ImageOpened 而永不切换。
-        _pendingFadeIn = false;
     }
 
     private static void OnSkeletonBoundsPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -424,48 +371,17 @@ public sealed class ThumbnailPresenter : Control
             _ => nameof(ThumbnailLoadState.Loading)
         };
 
-        // 退出 Loaded 时清掉挂起标记：条目被刷新置空后不得再切回图片终值。
-        if (State != ThumbnailLoadState.Loaded)
-        {
-            _pendingFadeIn = false;
-        }
-
-        // 只有「骨架 → 图片」这一次跃迁才切终值。判据必须是「上一次是 Loading」而非
-        // 「上一次不是 Loaded」：后者会把「滚入一个已加载的条目」也算作跃迁，
-        // 滚动时每张图都要重切一次，正是「图片显示后还闪」的直接来源。
-        // 升级加载（Loaded→Loaded）同样不属此列，新位图直接替换，图片本就可见。
-        var isSkeletonToImage = State == ThumbnailLoadState.Loaded
-            && _appliedState == ThumbnailLoadState.Loading;
-
-        // State 先于 Source 到达（实测顺序）：不可立即 GoToState(Loaded)——
-        // Loaded 的 Setters 会把 ImageLayer 置为全亮而 Source 仍为空，图片层+骨架层
-        // 双透明 = 格子闪成空白一帧。故保持骨架视觉并挂起，由 ImageOpened 补齐。
-        if (isSkeletonToImage && !_imageOpened)
-        {
-            _pendingFadeIn = true;
-            _appliedState = State;
-            return;
-        }
-
-        // 终值总由状态自身的 Setters 应用——它是唯一权威，
-        // 容器回收复用时靠它直接恢复，不依赖任何动画。
-        // 必须在上面的挂起分支之后执行：否则 State 先于 Source 到达时会提前把
-        // ImageLayer 置全亮、骨架层隐藏，闪出空白一帧，挂起机制随之失效。
+        // 终值一律由状态自身的 Setters 应用，且无条件 GoToState——不依赖任何「跃迁历史」或
+        // ImageOpened 门闩。State=Loaded 时位图已在 ThumbnailService 中 await SetSourceAsync
+        // 完成后才赋值（见 MediaItemViewModel.OnThumbnailChanged），必然可绘制。
+        //
+        // 旧实现以「上一次是 Loading 且 ImageOpened 未触发」为由挂起切换，等 ImageOpened 补齐；
+        // 但虚拟化容器复用时 DataContextChanged 会把 _imageOpened 清为 false，而探针 Image 指向
+        // 的是内存缓存里已解码过的同一 BitmapImage 实例——WinUI 对已解码的同一实例不再触发
+        // ImageOpened，门闩永不结算，图片层永远停在 Loading 骨架。表现即「首次打开正常、
+        // 二次打开（缓存命中）全骨架、滚动后容器重新 realize 才出图」。
         _ = VisualStateManager.GoToState(this, name, false);
-
-        // 内容已可绘制（ImageOpened 已触发）：完成切换。
-        if (isSkeletonToImage)
-        {
-            ShowLoadedState();
-        }
-
         _appliedState = State;
-    }
-
-    /// <summary>切换到图片终态（同步置值）；调用方须确保条目仍在视口内且内容已可绘制。</summary>
-    private void ShowLoadedState()
-    {
-        _ = VisualStateManager.GoToState(this, nameof(ThumbnailLoadState.Loaded), false);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -489,16 +405,12 @@ public sealed class ThumbnailPresenter : Control
         // 「骨架 → 图片」而重切终值，滚动时每张图都闪一次。
         // 置空表示「跃迁历史未知」，此后 State 的首次变化只设终值。
         _appliedState = null;
-        _pendingFadeIn = false;
-        _imageOpened = false;
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
-        // 停靠到静态的 Inactive 状态并复位挂起标记：容器已滚出视口，挂起的切换不应再发生。
+        // 停靠到静态的 Inactive 状态：容器已滚出视口，滚回时由 OnLoaded 按 State 恢复终值。
         // 不可停靠到 Loaded：那会让「已加载」与「已回收」两种语义混淆，滚回时无法恢复骨架屏。
-        _pendingFadeIn = false;
-        _imageOpened = false;
         _ = VisualStateManager.GoToState(this, InactiveStateName, false);
 
         // 刻意不重置 _appliedState：滚回同一条目时 State 未变，不应重切终值，

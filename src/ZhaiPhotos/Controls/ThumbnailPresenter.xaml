@@ -42,13 +42,12 @@
                                 CornerRadius="4"/>
 
                         <!-- 缩略图经 ImageBrush 承载（Border 圆角）：WinUI 3 的 Border 不裁剪子内容，
-                             ImageBrush 是保证圆角唯一的途径。ImageBrush 本身无「内容可绘制」信号，
-                             故在下方放置一个透明探针 Image（同一 Source）：Image 控件的 ImageOpened
-                             是控件级事件，无论位图是否已缓存都在图像真正可渲染时触发，作为可靠门闩。
-                             两个渲染路径共享同一 BitmapImage，纹理只解码一次。
+                             ImageBrush 是保证圆角唯一的途径。
                              Source **刻意不绑定**：{TemplateBinding} 是一次性求值，模板应用时
                              缩略图尚未到位（Source 为 null），此后 Source 变更不会同步，图片永不显示。
-                             改由代码后置在 Source 变更回调中写入。 -->
+                             改由代码后置在 Source 变更回调中写入。
+                             State=Loaded 时位图已解码完成，直接由视觉状态 Setters 切到可见，
+                             不再依赖探针 ImageOpened 门闩（容器复用时该事件对缓存位图不触发）。 -->
                         <Border x:Name="ImageLayer"
                                 CornerRadius="4"
                                 Opacity="0">
@@ -56,12 +55,6 @@
                                 <ImageBrush Stretch="Uniform"/>
                             </Border.Background>
                         </Border>
-
-                        <!-- 透明探针：仅用于监听 ImageOpened（内容可绘制信号），不参与显示。
-                             Opacity=0 不影响其加载流程，Source 由代码与 ImageLayer 同步写入。 -->
-                        <Image x:Name="ImageProbe"
-                                Opacity="0"
-                                IsHitTestVisible="False"/>
 
                         <!--
                             失败 / 缺失层：图标 + 标题 + 详情（详情即完整路径）。

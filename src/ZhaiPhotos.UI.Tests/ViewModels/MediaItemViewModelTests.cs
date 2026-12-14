@@ -23,7 +23,7 @@ public sealed class MediaItemViewModelTests
 {
     private static MediaItemViewModel CreateItem(MediaItem? item = null) => new(
         item ?? new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-        (_, _, _) => Task.FromResult<BitmapImage?>(null));
+        (_, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
 
     [Fact]
     public void SetFavorite_回写Item与字形()
@@ -126,7 +126,7 @@ public sealed class MediaItemViewModelTests
                 FileName = "a.jpg",
                 Kind = MediaKind.Image
             },
-            (_, size, _) =>
+            (_, _, size, _, _) =>
             {
                 requestedSize = size;
                 return Task.FromResult<BitmapImage?>(null);
@@ -170,7 +170,7 @@ public sealed class MediaItemViewModelTests
                     FileName = Path.GetFileName(path),
                     Kind = MediaKind.Image
                 },
-                (_, _, _) => Task.FromResult<BitmapImage?>(null));
+                (_, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
 
             await item.EnsureThumbnailAsync(256);
 
@@ -190,7 +190,7 @@ public sealed class MediaItemViewModelTests
         var gate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, token) =>
+            (_, _, _, _, token) =>
             {
                 token.Register(() => gate.TrySetCanceled(token));
                 return gate.Task;
@@ -214,7 +214,7 @@ public sealed class MediaItemViewModelTests
         var gate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, _) =>
+            (_, _, _, _, _) =>
             {
                 loadCount++;
                 return gate.Task;
@@ -228,4 +228,77 @@ public sealed class MediaItemViewModelTests
         gate.TrySetResult(null);
         await first;
     }
+
+    [Fact]
+    public async Task 首屏高优先级加载在途_尺寸回写不取消也不重复发起()
+    {
+        var loadCount = 0;
+        var firstGate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item = new MediaItemViewModel(
+            new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
+            (_, _, _, _, _) =>
+            {
+                loadCount++;
+                return firstGate.Task;
+            });
+
+        // 首屏高优先级加载发起，尚未完成——它是撤层等待的任务。
+        var first = item.EnsureThumbnailAsync(256, highPriority: true);
+
+        // 布局回写更大的真实尺寸，走普通优先级。
+        item.SetDimensions(1600, 800);
+        item.SetDisplaySize(1600, 800);
+        await item.EnsureThumbnailAsync(512);
+
+        // 首屏任务在途期间尺寸升级被推迟：不得发起第二次解码、也不得取消首个任务。
+        Assert.Equal(1, loadCount);
+        Assert.False(first.IsCompleted);
+
+        // 首屏任务正常完成，撤层得以在首图到位后发生。
+        firstGate.TrySetResult(null);
+        await first;
+    }
+
+    [Fact]
+    public async Task 首屏请求_接管布局先行发起的普通请求()
+    {
+        var loadCount = 0;
+        var highPriorityFlags = new List<bool>();
+        var gates = new Queue<TaskCompletionSource<BitmapImage?>>();
+
+        var item = new MediaItemViewModel(
+            new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
+            (_, _, _, highPriority, _) =>
+            {
+                loadCount++;
+                highPriorityFlags.Add(highPriority);
+                var gate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                gates.Enqueue(gate);
+                return gate.Task;
+            });
+
+        item.SetDimensions(1600, 800);
+
+        // 布局 realize 先于首屏批发起一次普通优先级请求（同尺寸），占用 _inflightSize。
+        var layoutFirst = item.EnsureThumbnailAsync(256);
+        Assert.Equal(1, loadCount);
+
+        // 首屏批随后提交同尺寸高优先级请求：必须接管并重发，
+        // 否则 WhenAll 等到的是 early-return 的空 Task，撤层时图未到位。
+        var firstScreen = item.EnsureThumbnailAsync(256, highPriority: true);
+
+        Assert.Equal(2, loadCount);
+        Assert.False(firstScreen.IsCompleted, "首屏任务必须等待真正的解码完成，不能提前收口");
+        Assert.False(highPriorityFlags[0]);
+        Assert.True(highPriorityFlags[1]);
+
+        // 被接管的普通请求取消后完成；首屏任务仍由自己的门控决定完成时机。
+        gates.Dequeue().TrySetResult(null);
+        await layoutFirst;
+        Assert.False(firstScreen.IsCompleted);
+
+        gates.Dequeue().TrySetResult(null);
+        await firstScreen;
+    }
+
 }
