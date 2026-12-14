@@ -262,17 +262,22 @@ public sealed partial class GalleryViewModel
 
             // EnsureThumbnailAsync 内部会创建 BitmapImage（DependencyObject，具线程亲和性），
             // 必须在 UI 线程发起；此处只收集任务，不能在 lambda 内 await，否则会自我死锁。
+            // 首屏条目以高优先级进入解码闸门，确保先于滚动进入视口的请求拿到解码槽。
             await _dispatcherQueue.EnqueueAsync(() =>
             {
                 foreach (var item in batch)
                 {
-                    tasks.Add(item.EnsureThumbnailAsync(_thumbnailSize));
+                    tasks.Add(item.EnsureThumbnailAsync(_thumbnailSize, highPriority: true));
                 }
             });
 
             // 批间让出 UI 线程：间隔内输入事件与渲染可插队，
-            // 把「UI 被连续钉死数秒」化为「平滑渐进」。
-            await Task.Delay(ThumbnailBatchGap).ConfigureAwait(false);
+            // 把「UI 被连续钉死数秒」化为「平滑渐进」。最后一批之后无需再等——
+            // 后面直接进 WhenAll，多等一个间隔只是把撤层推迟 40ms。
+            if (offset + ThumbnailBatchSize < items.Count)
+            {
+                await Task.Delay(ThumbnailBatchGap).ConfigureAwait(false);
+            }
         }
 
         // 等待本组全部完成：防上一页解码与下一页请求叠加，队列越滚越长。

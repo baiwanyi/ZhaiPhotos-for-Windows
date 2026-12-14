@@ -60,6 +60,11 @@ public sealed class GalleryViewModelTests
             return Task.CompletedTask;
         }
 
+        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(long Id, string Path)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path))]);
+
         public Task DeleteByIdsAsync(IReadOnlyList<long> ids, CancellationToken cancellationToken = default)
         {
             Items.RemoveAll(i => ids.Contains(i.Id));
@@ -166,12 +171,13 @@ public sealed class GalleryViewModelTests
         public double RasterizationScale { get; set; } = 1.0;
 
         public Task<BitmapImage?> GetThumbnailAsync(
-            string path, int size, CancellationToken cancellationToken = default) =>
+            long mediaId, string path, int size, bool highPriority = false,
+            CancellationToken cancellationToken = default) =>
             Task.FromResult<BitmapImage?>(null);
 
         public void Release(string path) { }
 
-        public void Invalidate(string path) { }
+        public void Invalidate(long mediaId, string path) { }
 
         public Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default) => Task.FromResult<(int, int)?>(null);

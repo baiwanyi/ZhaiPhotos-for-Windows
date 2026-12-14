@@ -36,7 +36,7 @@ public sealed class GallerySelectionServiceTests
             FileName = $"{id}.jpg",
             Kind = MediaKind.Image
         },
-        (_, _, _) => Task.FromResult<BitmapImage?>(null));
+        (_, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
 
     private int ChangedCount
     {

@@ -139,6 +139,14 @@
     <PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="2.1.74" ExcludeAssets="native" />
   </ItemGroup>
 
+  <!--
+    解码闸门（ThumbnailService.PriorityDecodeGate）是纯调度逻辑，向测试项目暴露 internal
+    以便离线验证「首屏高优先级先于普通请求准入」，无需 WinUI 视觉树。
+  -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="ZhaiPhotos.UI.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\ZhaiPhotos.Core\ZhaiPhotos.Core.csproj" />
     <ProjectReference Include="..\ZhaiPhotos.Data\ZhaiPhotos.Data.csproj" />

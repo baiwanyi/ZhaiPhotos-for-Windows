@@ -58,7 +58,7 @@ public sealed class ThumbnailLoadSchedulerTests : IDisposable
             FileName = $"{id}.jpg",
             Kind = MediaKind.Image
         },
-        (path, _, _) =>
+        (_, path, _, _, _) =>
         {
             _requestedPaths.Add(path);
             return Task.FromResult<BitmapImage?>(null);
