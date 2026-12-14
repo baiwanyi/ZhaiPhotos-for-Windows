@@ -1,17 +1,19 @@
 /**
  * 缩略图磁盘缓存。
- * 职责：把编码后的缩略图字节持久化到本地目录，按 LRU 容量驱逐最旧条目，
+ * 职责：把编码后的缩略图字节持久化到本地目录，容量超限时按访问时间驱逐最旧条目，
  *       让二次浏览与重启后的首屏跳过「读原图 → 解码 → 重采样 → 编码」全链路。
  * 复用约定：条目由 ThumbnailService 在编码管线内写入；读取端只认本类定义的条目格式；
  *          缓存目录统一取 AppPaths.ThumbnailCacheDirectory，禁止另立目录。
  * 关键约束：本类是纯字节 IO 设施，不触碰任何 WinUI 类型，放 Core 以便单元测试；
- *          两级哈希分桶杜绝原路径中的非法字符，代价是初始化要递归枚举全部桶目录；
+ *          缓存键改为媒体稳定标识（入库条目的主键 / 未入库条目的路径派生键），
+ *          文件改名或移动不再让缓存整体失效；
+ *          不在启动时递归枚举数万目录、不持有全量条目字典——十万级条目下这两项是主要瓶颈；
+ *          容量账本在首次写入时惰性扫描一次建立，此后增量维护，超限时按文件访问时间驱逐；
  *          条目头携带源文件 mtime + 大小指纹，源文件被编辑后旧缩略图自动失效；
  *          全部失败（磁盘满、权限、文件被占用）一律静默——磁盘缓存是加速层，
  *          任何故障都不允许影响主解码路径，最多退化为重新编码。
  */
 
-using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
 using ZhaiPhotos.Core.Models;
@@ -21,36 +23,32 @@ namespace ZhaiPhotos.Core.Services;
 /// <summary>缩略图磁盘缓存。</summary>
 public interface IThumbnailDiskCache
 {
-    /// <summary>扫描缓存目录重建 LRU 表；应用启动时调用一次，可重复调用。</summary>
-    /// <returns>扫描登记的条目数；调用方可据此确认扫描是否生效。</returns>
-    Task<int> InitializeAsync(CancellationToken cancellationToken = default);
-
     /// <summary>读取条目；未命中、源文件已变化或条目损坏时返回 null（并清理失效条目）。</summary>
-    /// <param name="path">源媒体文件完整路径。</param>
+    /// <param name="cacheKey">媒体稳定标识。</param>
+    /// <param name="sourcePath">源媒体文件完整路径，仅用于指纹校验。</param>
     /// <param name="bucket">解码档位（物理像素最长边）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<byte[]?> TryGetAsync(string path, int bucket, CancellationToken cancellationToken = default);
+    Task<byte[]?> TryGetAsync(string cacheKey, string sourcePath, int bucket, CancellationToken cancellationToken = default);
 
     /// <summary>写入条目；内部含原子替换与容量驱逐，调用方可 await（测试）或弃任务（生产热路径）。</summary>
-    /// <param name="path">源媒体文件完整路径。</param>
+    /// <param name="cacheKey">媒体稳定标识。</param>
+    /// <param name="sourcePath">源媒体文件完整路径，仅用于指纹头。</param>
     /// <param name="bucket">解码档位（物理像素最长边）。</param>
     /// <param name="payload">编码后的图像字节（不含指纹头，由本类负责添加）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task StoreAsync(string path, int bucket, byte[] payload, CancellationToken cancellationToken = default);
+    Task StoreAsync(string cacheKey, string sourcePath, int bucket, byte[] payload, CancellationToken cancellationToken = default);
 
-    /// <summary>删除指定源文件在全部档位上的条目。</summary>
-    /// <param name="path">源媒体文件完整路径。</param>
-    void Invalidate(string path);
+    /// <summary>删除指定媒体在全部档位上的条目。</summary>
+    /// <param name="cacheKey">媒体稳定标识。</param>
+    void Invalidate(string cacheKey);
 }
 
-/// <summary>基于文件系统目录的 LRU 磁盘缓存实现。</summary>
+/// <summary>基于文件系统目录的缩略图缓存实现。</summary>
 /// <remarks>
-/// 分桶：两级各取 2 个十六进制字符，共 256 × 256 = 65536 个叶目录；同一文件的全部档位聚在同一桶内，
-/// 删除与扫描的局部性好，代价是初始化必须递归枚举全部桶目录（后台任务，可接受）。
-/// 访问序：内存表每次命中都更新；磁盘侧以文件 LastWriteTimeUtc 作跨会话代理，按 <see cref="TouchThrottle"/>
-/// 节流回写，避免滚动浏览时的小 IO 洪峰。重启后经 <see cref="InitializeAsync"/> 扫描重建；
-/// 扫描完成前 <see cref="TryGetAsync"/> 按路径哈希直接查盘，首屏无需等待桶目录枚举即可命中已有成品。
-/// 已知项：百万级条目时 LRU 内存表约占 150 MB，规模继续上涨需改紧凑存储。
+/// 分桶：两级各取 2 个十六进制字符，共 256 × 256 = 65536 个叶目录；同一媒体的全部档位聚在同一桶内，
+/// 删除的局部性好。读取时按缓存键直接定址查盘，重启后首屏无需等待任何扫描。
+/// 访问序：每次命中按节流阈值回写文件 LastWriteTimeUtc，跨进程持久；容量账本首次写入时惰性扫描建立，
+/// 此后原子增量维护，超限时才枚举目录驱逐到 90%。
 /// </remarks>
 public sealed class ThumbnailDiskCache : IThumbnailDiskCache
 {
@@ -63,31 +61,19 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// <summary>LRU 容量。</summary>
     private readonly long _capacityBytes;
 
-    /// <summary>驱逐目标：超限后裁剪到容量的 90%，避免每次写入都触发驱逐。</summary>
+    /// <summary>驱逐目标：超限后裁剪到容量的 90%，避免频繁触发驱逐。</summary>
     private const double EvictionTargetRatio = 0.9;
 
-    /// <summary>命中 touch 节流阈值：磁盘 LastWriteTime 仅作为跨会话访问序代理，
-    /// 内存表每次命中都更新，磁盘只在间隔超过该值时回写，避免滚动浏览时的小 IO 洪峰。</summary>
+    /// <summary>命中 touch 节流阈值：磁盘 LastWriteTime 仅作为跨会话访问序代理。</summary>
     private static readonly TimeSpan TouchThrottle = TimeSpan.FromSeconds(60);
 
     private readonly string _directory;
-    private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
-    private readonly object _evictionGate = new();
+    private readonly object _ledgerGate = new();
     private long _totalBytes;
+    private bool _ledgerInitialized;
 
-    /// <summary>
-    /// 初始化扫描是否完成。扫描期间内存表不完整，读路径按哈希直接查盘，
-    /// 避免重启后首屏因等待全量枚举而重复全量编码。
-    /// </summary>
-    private volatile bool _initialized;
-
-    /// <summary>条目元数据。</summary>
-    /// <param name="Size">条目文件字节数（含指纹头）。</param>
-    /// <param name="LastAccess">最近访问时间；启动期取自文件 LastWriteTimeUtc。</param>
-    private sealed record Entry(long Size, DateTimeOffset LastAccess)
-    {
-        public Entry Touch() => this with { LastAccess = DateTimeOffset.UtcNow };
-    }
+    /// <summary>路径哈希统一使用 UTF-8：跨进程 / 跨机器结果一致。</summary>
+    private static readonly System.Text.Encoding TextEncoding = System.Text.Encoding.UTF8;
 
     /// <summary>初始化磁盘缓存。</summary>
     /// <param name="directory">条目存放目录。</param>
@@ -102,105 +88,20 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     }
 
     /// <inheritdoc />
-    public Task<int> InitializeAsync(CancellationToken cancellationToken = default)
+    public async Task<byte[]?> TryGetAsync(
+        string cacheKey, string sourcePath, int bucket, CancellationToken cancellationToken = default)
     {
-        return Task.Run(
-            () =>
-            {
-                Directory.CreateDirectory(_directory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
 
-                // InitializeAsync 契约允许重复调用：先清空指数与账本再重建，
-                // 否则第二次调用会把同一批文件的大小重复累加，误判超容并驱逐有效条目。
-                // 覆盖期间一并按未初始化处理，读路径走直接查盘，不留查表空窗。
-                _initialized = false;
-                _entries.Clear();
-                _totalBytes = 0;
+        var entryPath = GetEntryRelativePath(cacheKey, bucket);
+        var target = Path.Combine(_directory, entryPath);
 
-                // 哈希分桶后条目分散在两级共 65536 个叶目录里，递归枚举一次性重建。
-                var options = new EnumerationOptions
-                {
-                    RecurseSubdirectories = true,
-                    IgnoreInaccessible = true
-                };
-
-                foreach (var file in Directory.EnumerateFiles(_directory, "*.px", options))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    try
-                    {
-                        var info = new FileInfo(file);
-
-                        // 0 字节条目是上次写入中断的残骸，直接清掉。
-                        if (info.Length < HeaderLength)
-                        {
-                            info.Delete();
-                            continue;
-                        }
-
-                        // LastWriteTimeUtc 由命中时的节流 touch 维护，重启后即恢复访问序。
-                        // 此处不累加 _totalBytes：扫描期间 StoreAsync 可能并发 Upsert 记账，
-                        // 逐条累加会重复计数；扫描结束后从 _entries 统一求和。
-                        _entries[Path.GetRelativePath(_directory, file)] = new Entry(info.Length, info.LastWriteTimeUtc);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    {
-                        // 单个文件扫描失败不影响其余条目。
-                    }
-                }
-
-                long total = 0;
-
-                foreach (var entry in _entries.Values)
-                {
-                    total += entry.Size;
-                }
-
-                _totalBytes = total;
-                _initialized = true;
-
-                return _entries.Count;
-            },
-            cancellationToken);
-    }
-
-    /// <inheritdoc />
-    public async Task<byte[]?> TryGetAsync(string path, int bucket, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-
-        var entryPath = GetEntryRelativePath(path, bucket);
-
-        // 初始化完成后表即权威；扫描期间表不完整，按哈希直接查盘，
-        // 让重启后的首屏仍命中已有成品，不必等待全量桶目录枚举。
-        if (_initialized)
-        {
-            if (!_entries.ContainsKey(entryPath))
-            {
-                return null;
-            }
-        }
-        else if (!File.Exists(Path.Combine(_directory, entryPath)))
-        {
-            return null;
-        }
-
-        return await TryReadEntryAsync(path, entryPath, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>读取并校验单个条目；初始化期间不改动账本，避免与扫描重建竞争。</summary>
-    /// <param name="path">源媒体文件完整路径。</param>
-    /// <param name="entryPath">条目相对路径。</param>
-    /// <param name="cancellationToken">取消令牌。</param>
-    private async Task<byte[]?> TryReadEntryAsync(
-        string path, string entryPath, CancellationToken cancellationToken)
-    {
         byte[] bytes;
 
         try
         {
-            bytes = await File.ReadAllBytesAsync(Path.Combine(_directory, entryPath), cancellationToken)
-                .ConfigureAwait(false);
+            bytes = await File.ReadAllBytesAsync(target, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -208,27 +109,25 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
             return null;
         }
 
-        if (bytes.Length < HeaderLength || !IsSourceUnchanged(path, bytes))
+        if (bytes.Length < HeaderLength || !IsSourceUnchanged(sourcePath, bytes))
         {
             // 源文件已编辑或条目损坏：旧缩略图不再可信，即时删除避免后续重复命中。
-            Discard(entryPath);
+            Discard(target);
             return null;
         }
 
-        if (_initialized)
-        {
-            RecordHit(entryPath);
-        }
+        RecordHit(target);
 
         return bytes[HeaderLength..];
     }
 
     /// <inheritdoc />
-    public async Task StoreAsync(string path, int bucket, byte[] payload, CancellationToken cancellationToken = default)
+    public async Task StoreAsync(
+        string cacheKey, string sourcePath, int bucket, byte[] payload, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
-
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
 
         if (payload.Length == 0)
         {
@@ -238,7 +137,7 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         FileInfo? source;
         try
         {
-            source = new FileInfo(path);
+            source = new FileInfo(sourcePath);
 
             if (!source.Exists)
             {
@@ -250,15 +149,18 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
             return;
         }
 
-        var entryPath = GetEntryRelativePath(path, bucket);
+        var entryPath = GetEntryRelativePath(cacheKey, bucket);
+        var targetPath = Path.Combine(_directory, entryPath);
         var entrySize = HeaderLength + payload.Length;
+
+        // 覆盖写须先记下旧大小，写入后用「新-旧」增量记账，避免总量虚高或漏增。
+        var previousLength = FileExistsLength(targetPath);
 
         try
         {
             // temp + 原子替换：并发写入同一档位时不会让读者看到半截文件。
             // 分桶子目录随首个条目懒创建。
-            var tempPath = Path.Combine(_directory, entryPath + ".tmp");
-            var targetPath = Path.Combine(_directory, entryPath);
+            var tempPath = targetPath + ".tmp";
 
             Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
 
@@ -276,39 +178,108 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
             return;
         }
 
-        Upsert(entryPath, entrySize);
+        if (RecordEntry(entrySize, previousLength) > _capacityBytes)
+        {
+            Evict();
+        }
     }
 
     /// <inheritdoc />
-    public void Invalidate(string path)
+    public void Invalidate(string cacheKey)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
 
         foreach (var bucket in ThumbnailSizes.DecodeBuckets)
         {
-            var entryPath = GetEntryRelativePath(path, bucket);
+            var entryPath = GetEntryRelativePath(cacheKey, bucket);
+            var target = Path.Combine(_directory, entryPath);
 
-            if (_entries.TryRemove(entryPath, out var entry))
+            DeleteAndAdjustLedger(target);
+        }
+    }
+
+    /// <summary>登记条目大小并累加总量；首次写入时惰性扫描目录建立账本。</summary>
+    /// <param name="entrySize">本次写入后的条目字节数。</param>
+    /// <param name="previousLength">写入前该条目的字节数；覆盖写时为旧值，新条目为 0。</param>
+    private long RecordEntry(long entrySize, long previousLength)
+    {
+        lock (_ledgerGate)
+        {
+            if (!_ledgerInitialized)
             {
-                lock (_evictionGate)
+                // 扫描时本次写入已在盘上，直接以其为准，不再叠加增量。
+                _totalBytes = ScanTotalBytes();
+                _ledgerInitialized = true;
+            }
+            else
+            {
+                // 覆盖写时旧字节不计入新增，避免总量虚高提前触发驱逐。
+                _totalBytes += entrySize - previousLength;
+            }
+
+            return _totalBytes;
+        }
+    }
+
+    /// <summary>首次写入时扫描目录得到实际占用；不在启动时调用，避免阻塞首屏。</summary>
+    private long ScanTotalBytes()
+    {
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true
+            };
+
+            return Directory
+                .EnumerateFiles(_directory, "*.px", options)
+                .Sum(file => FileExistsLength(file));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>读取文件大小；不存在或不可访问时按 0 处理。</summary>
+    private static long FileExistsLength(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Exists ? new FileInfo(path).Length : 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>删除文件或目录条目并同步扣减账本；账本未初始化时不扣减。</summary>
+    private void DeleteAndAdjustLedger(string path)
+    {
+        var size = FileExistsLength(path);
+
+        if (size == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+
+            lock (_ledgerGate)
+            {
+                if (_ledgerInitialized)
                 {
-                    _totalBytes -= entry.Size;
+                    _totalBytes -= size;
                 }
             }
-
-            try
-            {
-                var target = Path.Combine(_directory, entryPath);
-
-                if (File.Exists(target))
-                {
-                    File.Delete(target);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // 删除失败留给 LRU 驱逐兜底。
-            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 删除失败留给后续驱逐兜底。
         }
     }
 
@@ -345,135 +316,125 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         stream.Write(header);
     }
 
-    /// <summary>路径哈希统一使用 UTF-8：跨进程 / 跨机器结果一致。</summary>
-    private static readonly System.Text.Encoding TextEncoding = System.Text.Encoding.UTF8;
-
     /// <summary>计算条目相对路径：哈希前 4 个十六进制字符分为两级子目录，桶内文件名含档位前缀。</summary>
-    private static string GetEntryRelativePath(string path, int bucket)
+    private static string GetEntryRelativePath(string cacheKey, int bucket)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(TextEncoding.GetBytes(path)), 0, HashBytes);
+        var hash = Convert.ToHexString(SHA256.HashData(TextEncoding.GetBytes(cacheKey)), 0, HashBytes);
 
         return Path.Combine(hash[..2], hash[2..4], $"{bucket}-{hash}.px");
     }
 
-    /// <summary>记录一次命中：内存表立即刷新，磁盘 LastWriteTime 节流回写以持久化访问序。</summary>
-    private void RecordHit(string entryPath)
+    /// <summary>命中时按节流阈值回写文件时间，作为跨会话的 LRU 访问序。</summary>
+    private static void RecordHit(string target)
     {
-        var previous = _entries.GetOrAdd(entryPath, new Entry(0, DateTimeOffset.MinValue));
-        _entries[entryPath] = previous.Touch();
-
-        var lastAccess = previous.LastAccess;
-
-        if (DateTimeOffset.UtcNow - lastAccess < TouchThrottle)
+        try
         {
-            return;
-        }
+            var info = new FileInfo(target);
 
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                File.SetLastWriteTimeUtc(Path.Combine(_directory, entryPath), DateTime.UtcNow);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // touch 失败仅影响重启后的 LRU 精度。
-            }
-        });
-    }
-
-    /// <summary>写入或更新条目元数据，并按需驱逐。</summary>
-    private void Upsert(string entryPath, long entrySize)
-    {
-        lock (_evictionGate)
-        {
-            if (_entries.TryGetValue(entryPath, out var existing))
-            {
-                _totalBytes -= existing.Size;
-            }
-
-            _entries[entryPath] = new Entry(entrySize, DateTimeOffset.UtcNow);
-            _totalBytes += entrySize;
-
-            if (_totalBytes <= _capacityBytes)
+            if (DateTimeOffset.UtcNow - info.LastWriteTimeUtc < TouchThrottle)
             {
                 return;
             }
-        }
 
-        Evict();
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    File.SetLastWriteTimeUtc(target, DateTime.UtcNow);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // touch 失败仅影响重启后的 LRU 精度。
+                }
+            }, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // stat 失败不影响命中结果。
+        }
     }
 
-    /// <summary>按访问序从旧到新驱逐，直到总量回到容量的 90%。</summary>
+    /// <summary>按访问时间从旧到新驱逐，直到总量降到容量的 90%。</summary>
     /// <remarks>
-    /// 候选选择在锁外完成：全量排序在十万级条目下可达数十毫秒，
-    /// 与记账共用一把锁会把这段停顿直接叠加到写入热路径；
-    /// 锁内只做单条记账与删除（短临界区），候选过期由 TryRemove 失败兜底。
-    /// 驱逐是超容后的收敛过程：本次未删够时由下一次写入再次触发，无需一次删尽。
+    /// 扫描只在写入超限时触发，故不会像旧实现那样在启动时递归枚举全部桶目录；
+    /// 候选按时间排序，逐个删除并扣减记账，删除失败的文件由下次驱逐再回收。
     /// </remarks>
     private void Evict()
     {
         var target = (long)(_capacityBytes * EvictionTargetRatio);
 
-        var candidates = _entries
-            .OrderBy(pair => pair.Value.LastAccess)
-            .Select(pair => pair.Key)
-            .ToList();
+        FileInfo[] candidates;
+
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true
+            };
+
+            candidates = Directory
+                .EnumerateFiles(_directory, "*.px", options)
+                .Select(file => new FileInfo(file))
+                .OrderBy(info => info.LastWriteTimeUtc)
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
 
         foreach (var candidate in candidates)
         {
-            // 锁外读取容量计数：long 跨线程读取必须经 Interlocked，避免 32 位平台上的撕裂。
-            if (Interlocked.Read(ref _totalBytes) <= target)
+            lock (_ledgerGate)
             {
-                return;
-            }
-
-            if (!_entries.TryRemove(candidate, out var entry))
-            {
-                // 候选已被并发路径移除（读失效 / 重复驱逐）：跳过即可。
-                continue;
-            }
-
-            lock (_evictionGate)
-            {
-                _totalBytes -= entry.Size;
+                if (_totalBytes <= target)
+                {
+                    return;
+                }
             }
 
             try
             {
-                File.Delete(Path.Combine(_directory, candidate));
+                var size = candidate.Length;
+                candidate.Delete();
+
+                lock (_ledgerGate)
+                {
+                    _totalBytes -= size;
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // 条目正被读取时删除会失败：表已移除，磁盘空间由后续驱逐再回收。
+                // 条目正被读取时删除会失败：记账保留，磁盘空间由后续驱逐再回收。
             }
         }
     }
 
-    /// <summary>删除失效条目并回收容量计数。</summary>
-    /// <remarks>扫描期间账本由 InitializeAsync 重建，此时只删文件不扣减，避免重复记账。</remarks>
-    private void Discard(string entryPath)
+    /// <summary>删除失效条目（含零字节残骸）；账本按实际文件大小校准。</summary>
+    private void Discard(string target)
     {
-        if (_initialized && _entries.TryRemove(entryPath, out var entry))
-        {
-            lock (_evictionGate)
-            {
-                _totalBytes -= entry.Size;
-            }
-        }
+        long size;
 
         try
         {
-            var target = Path.Combine(_directory, entryPath);
-
-            if (File.Exists(target))
-            {
-                File.Delete(target);
-            }
+            size = File.Exists(target) ? new FileInfo(target).Length : 0;
+            File.Delete(target);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // 删除失败留给后续驱逐兜底。
+            return;
+        }
+
+        if (size > 0)
+        {
+            lock (_ledgerGate)
+            {
+                if (_ledgerInitialized)
+                {
+                    _totalBytes -= size;
+                }
+            }
         }
     }
 }

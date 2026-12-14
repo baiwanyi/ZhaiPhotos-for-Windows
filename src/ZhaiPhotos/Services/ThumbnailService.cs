@@ -59,23 +59,31 @@ public interface IThumbnailService
     double RasterizationScale { get; set; }
 
     /// <summary>获取指定文件的缩略图；失败时返回 null，取消时抛出 <see cref="OperationCanceledException"/>。</summary>
+    /// <param name="mediaId">媒体数据库主键；未入库条目为 0，此时磁盘缓存键回落到路径。</param>
     /// <param name="path">媒体文件完整路径。</param>
     /// <param name="size">显示区最长边（逻辑像素）。</param>
+    /// <param name="highPriority">是否首屏高优先级：为 true 时在解码闸门中优先准入，用于首屏出图。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<BitmapImage?> GetThumbnailAsync(
+        long mediaId,
         string path,
         int size,
+        bool highPriority = false,
         CancellationToken cancellationToken = default);
 
     /// <summary>供绑定与委托使用的缩略图加载入口，等价于 <see cref="GetThumbnailAsync"/>。</summary>
+    /// <param name="mediaId">媒体数据库主键；未入库条目为 0。</param>
     /// <param name="path">媒体文件完整路径。</param>
     /// <param name="size">显示区最长边（逻辑像素）。</param>
+    /// <param name="highPriority">是否首屏高优先级。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<BitmapImage?> LoadThumbnailAsyncCore(
+        long mediaId,
         string path,
         int size,
+        bool highPriority,
         CancellationToken cancellationToken) =>
-        GetThumbnailAsync(path, size, cancellationToken);
+        GetThumbnailAsync(mediaId, path, size, highPriority, cancellationToken);
 
     /// <summary>读取媒体的显示尺寸（像素）；失败或不支持时返回 null。</summary>
     /// <param name="path">媒体文件完整路径。</param>
@@ -85,8 +93,9 @@ public interface IThumbnailService
         CancellationToken cancellationToken = default);
 
     /// <summary>移除指定文件的缓存条目。</summary>
+    /// <param name="mediaId">媒体数据库主键；未入库条目为 0。</param>
     /// <param name="path">媒体文件完整路径。</param>
-    void Invalidate(string path);
+    void Invalidate(long mediaId, string path);
 
     /// <summary>
     /// 仅释放内存位图，保留磁盘条目。用于切换视图 / 列表瘦身等「回收内存」场景：
@@ -151,8 +160,8 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
     /// <summary>磁盘缓存层；命中时跳过全量解码，编码成功后顺手持久化。可为 null（单测 / 显式关闭）。</summary>
     private readonly IThumbnailDiskCache? _diskCache;
 
-    /// <summary>解码节流阀：限制同时进行的重采样数量。</summary>
-    private readonly SemaphoreSlim _decodeGate = new(DecodeConcurrency);
+    /// <summary>解码节流阀：限制同时进行的重采样数量；首屏请求优先准入。</summary>
+    private readonly PriorityDecodeGate _decodeGate = new(DecodeConcurrency);
 
     /// <summary>尺寸探测结果；键为文件路径，值随缓存常驻（每条仅两个 int，十万条也才数 MB）。</summary>
     private readonly ConcurrentDictionary<string, (int Width, int Height)> _dimensions =
@@ -185,8 +194,10 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
 
     /// <inheritdoc />
     public async Task<BitmapImage?> GetThumbnailAsync(
+        long mediaId,
         string path,
         int size,
+        bool highPriority = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -196,6 +207,7 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
         var requestedBucket = ThumbnailSizes.SnapToBucket(Math.Ceiling(size * _rasterizationScale));
         var bucket = requestedBucket <= UnifiedBucket ? UnifiedBucket : requestedBucket;
         var cacheKey = $"{path}|{bucket}";
+        var diskCacheKey = BuildDiskCacheKey(mediaId, path);
 
         if (_cache.TryGetValue(cacheKey, out BitmapImage? cached) && cached is not null)
         {
@@ -208,10 +220,9 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
             // 整页提交时每条会产生多次续体，若全部 ConfigureAwait(true) 回到 UI 线程，
             // 数百次排队会把 UI 线程占满数十秒，表现为加载完成后界面长时间无响应。
             // 仅最后的位图创建需要回到 UI 线程（BitmapImage 是 DependencyObject）。
-            await _decodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _decodeGate.WaitAsync(highPriority, cancellationToken).ConfigureAwait(false);
 
             byte[]? encodedBytes;
-            var diskHit = false;
 
             try
             {
@@ -219,21 +230,39 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
                 // 它同样是一次文件 IO，且被 EncodeTimeout 的超时保护覆盖。
                 encodedBytes = _diskCache is null
                     ? null
-                    : await _diskCache.TryGetAsync(path, bucket, cancellationToken).ConfigureAwait(false);
-                diskHit = encodedBytes is not null;
+                    : await _diskCache.TryGetAsync(diskCacheKey, path, bucket, cancellationToken).ConfigureAwait(false);
 
                 if (encodedBytes is null)
                 {
                     // 超时只在等待侧收口（WaitAsync），及时释放信号量槽位让管线自愈。
-                    // 内部编码任务无人 await，必须挂观察续体吞掉其异常，
-                    // 否则 faulted Task 被 GC 时触发 UnobservedTaskException 污染日志。
+                    // 内部编码任务无人 await，挂单一续体同时负责「观察异常」与「落盘」：
+                    // 等待侧取消/超时后编码可能仍在跑并把字节产出，若只在 await 成功后落盘，
+                    // 这批已付 IO 的成果会被丢弃，下一次请求又走完整解码链路。故把落盘绑在
+                    // 任务本身的完成续体上，与等待侧的取消决策解耦。
                     using var encodeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     var encodeTask = Task.Run(() => EncodeThumbnailAsync(path, bucket), encodeCts.Token);
 
                     _ = encodeTask.ContinueWith(
-                        completed => _ = completed.Exception,
+                        completed =>
+                        {
+                            if (completed.IsFaulted)
+                            {
+                                // 吞掉观测到的异常，避免 faulted Task 被 GC 时污染日志。
+                                _ = completed.Exception;
+                                return;
+                            }
+
+                            if (completed.IsCanceled || completed.Result is null || _diskCache is null)
+                            {
+                                return;
+                            }
+
+                            // 落盘是顺手行为：失败静默、不等待、不占用主路径。
+                            _ = _diskCache.StoreAsync(
+                                diskCacheKey, path, bucket, completed.Result, CancellationToken.None);
+                        },
                         CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default);
 
                     try
@@ -245,12 +274,6 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
                     {
                         // 超时或取消后不再等待残留任务，但发信号让其尽早退出。
                         await encodeCts.CancelAsync().ConfigureAwait(false);
-                    }
-
-                    if (encodedBytes is not null && _diskCache is not null)
-                    {
-                        // 落盘是顺手行为：失败静默、不等待、不占用主路径，下次命中即可回本。
-                        _ = _diskCache.StoreAsync(path, bucket, encodedBytes, CancellationToken.None);
                     }
                 }
             }
@@ -355,7 +378,7 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
     }
 
     /// <inheritdoc />
-    public void Invalidate(string path)
+    public void Invalidate(long mediaId, string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
@@ -366,8 +389,16 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
 
         // 磁盘条目同步删除：Invalidate 语义是「源内容已失效」，两层数据必须同时清。
         // 磁盘侧失败静默，残留条目由指纹校验或 LRU 驱逐兜底。
-        _diskCache?.Invalidate(path);
+        _diskCache?.Invalidate(BuildDiskCacheKey(mediaId, path));
     }
+
+    /// <summary>构造磁盘缓存键：入库条目按稳定主键定址，未入库条目（主键 0）回落到完整路径。</summary>
+    /// <remarks>
+    /// 主键定址让文件改名 / 移动后仍命中同一份成品；未入库条目多为一次性查看，
+    /// 数量少且无主键，用路径足以区分。两条路径加前缀隔离，避免与主键的字符串表示撞键。
+    /// </remarks>
+    private static string BuildDiskCacheKey(long mediaId, string path) =>
+        mediaId > 0 ? $"m{mediaId}" : $"p{path}";
 
     /// <inheritdoc />
     public void Release(string path)
@@ -710,4 +741,142 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
 
     private static bool IsVideoFile(string path) =>
         Core.Services.MediaFileClassifier.Classify(path) == Core.Models.MediaKind.Video;
+
+    /// <summary>优先级感知的异步解码闸门。</summary>
+    /// <remarks>
+    /// 双队列 + 单一并发计数：高优先级（首屏）等待者总在普通等待者之前准入，
+    /// 保证首屏条目不被滚动进视口的请求挤在后面；同队列内 FIFO，避免饿死。
+    /// 已持有槽位的请求不抢占——抢占会中断正在进行的编码、浪费已付 IO，
+    /// 优先级只作用于排队准入这一刻。取消的等待者原地标记，出队时跳过。
+    /// </remarks>
+    internal sealed class PriorityDecodeGate : IDisposable
+    {
+        private readonly int _maxConcurrency;
+        private readonly object _sync = new();
+        private readonly Queue<Waiter> _high = new();
+        private readonly Queue<Waiter> _normal = new();
+        private int _activeCount;
+
+        /// <summary>排队中的等待者；Completion 在获得槽位时置结果，取消时置取消。</summary>
+        private sealed class Waiter
+        {
+            public TaskCompletionSource<bool> Completion { get; } =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public CancellationTokenRegistration CancellationRegistration { get; set; }
+
+            public bool Canceled { get; set; }
+        }
+
+        public PriorityDecodeGate(int maxConcurrency) => _maxConcurrency = maxConcurrency;
+
+        /// <summary>等待一个解码槽位；高优先级请求进入高优先级队列。</summary>
+        public Task WaitAsync(bool highPriority, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            Waiter waiter;
+            lock (_sync)
+            {
+                // 无排队者且有空槽时直接进入，避免无谓的 TCS 分配。
+                if (_activeCount < _maxConcurrency && _high.Count == 0 && _normal.Count == 0)
+                {
+                    _activeCount++;
+                    return Task.CompletedTask;
+                }
+
+                waiter = new Waiter();
+                (highPriority ? _high : _normal).Enqueue(waiter);
+            }
+
+            waiter.CancellationRegistration = cancellationToken.Register(static state =>
+            {
+                var (gate, item, token) = ((PriorityDecodeGate, Waiter, CancellationToken))state!;
+                gate.Cancel(item, token);
+            }, (this, waiter, cancellationToken));
+
+            return waiter.Completion.Task;
+        }
+
+        /// <summary>释放一个槽位：优先把槽转交给高队列队首，无等待者则归还计数。</summary>
+        public void Release()
+        {
+            Waiter? next = null;
+            CancellationTokenRegistration registration = default;
+
+            lock (_sync)
+            {
+                next = DequeueNext();
+
+                // 槽位直接转交给 next，活跃数不变；没有 next 才归还计数。
+                if (next is null)
+                {
+                    _activeCount--;
+                }
+                else
+                {
+                    registration = next.CancellationRegistration;
+
+                    // 与 Cancel 在同一把锁内裁决结果：先入锁者赢，杜绝「取消抢先导致槽位泄漏」。
+                    // TCS 用 RunContinuationsAsynchronously，锁内置结果不会内联执行下游续体。
+                    next.Completion.TrySetResult(true);
+                }
+            }
+
+            // registration.Dispose 会等待正在执行的取消回调；回调也要拿 _sync，
+            // 故必须在锁外释放，否则自锁。
+            if (next is not null)
+            {
+                registration.Dispose();
+            }
+        }
+
+        /// <summary>标记等待者为取消；出队时跳过，避免队列扫描移除的开销。</summary>
+        private void Cancel(Waiter waiter, CancellationToken cancellationToken)
+        {
+            lock (_sync)
+            {
+                waiter.Canceled = true;
+                waiter.Completion.TrySetCanceled(cancellationToken);
+            }
+        }
+
+        /// <summary>按高→普通顺序取出首个未取消的等待者；调用方须持有 _sync。</summary>
+        private Waiter? DequeueNext()
+        {
+            while (_high.Count > 0)
+            {
+                var waiter = _high.Dequeue();
+
+                if (!waiter.Canceled)
+                {
+                    return waiter;
+                }
+            }
+
+            while (_normal.Count > 0)
+            {
+                var waiter = _normal.Dequeue();
+
+                if (!waiter.Canceled)
+                {
+                    return waiter;
+                }
+            }
+
+            return null;
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                _high.Clear();
+                _normal.Clear();
+            }
+        }
+    }
 }

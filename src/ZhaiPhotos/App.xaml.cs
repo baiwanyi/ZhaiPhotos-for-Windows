@@ -215,24 +215,15 @@ public partial class App : Application
         await ResumeBackgroundServicesAsync();
     }
 
-    /// <summary>后台初始化：重建缩略图磁盘缓存 LRU 表，并把音乐库曲目恢复进内存。</summary>
+    /// <summary>后台初始化：把音乐库曲目恢复进内存。</summary>
     /// <remarks>
-    /// 两段失败一律静默——缓存失败后续读取按未命中处理、音乐库失败短片页退化为无背景音乐，
-    /// 都不该影响启动主链。本次启动带文件激活时由主窗口在媒体打开完成后调用本方法
+    /// 失败一律静默——音乐库失败短片页退化为无背景音乐，不该影响启动主链。
+    /// 缩略图磁盘缓存已改为按稳定键直接定址、无启动扫描，故不再需要在此重建 LRU 表。
+    /// 本次启动带文件激活时由主窗口在媒体打开完成后调用本方法
     /// （见 <see cref="ShowMainWindowAsync"/>），避免与媒体打开争线程与磁盘。
     /// </remarks>
     public static async Task ResumeBackgroundServicesAsync()
     {
-        // 窗口先激活不阻塞首屏，再后台重建磁盘缓存 LRU 表；失败静默（缓存层自愈为重新编码）。
-        try
-        {
-            await Services.GetRequiredService<IThumbnailDiskCache>().InitializeAsync();
-        }
-        catch (Exception)
-        {
-            // 磁盘缓存初始化失败不影响首屏：后续读取按未命中处理。
-        }
-
         // 音乐库曲目：从索引库直接恢复到内存，避免每次启动都递归扫描音乐目录
         // （机械盘上扫描上千文件耗时可达秒级）。失败不影响首屏，短片页退化为无背景音乐。
         try
@@ -482,6 +473,7 @@ public partial class App : Application
             sp.GetRequiredService<MediaMetadataBackfillService>(),
             sp.GetRequiredService<ISettingsService>(),
             sp.GetRequiredService<IMusicLibraryService>(),
+            sp.GetRequiredService<IThumbnailService>(),
             () =>
             {
                 // 延迟读设置：此时 ShellViewModel 已从磁盘加载完毕，Current 才是真实值。

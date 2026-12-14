@@ -33,7 +33,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
     /// <summary>显示尺寸容差（逻辑像素）：布局抖动在该幅度内视为不变。</summary>
     private const double DisplaySizeTolerance = 1.0;
 
-    private readonly Func<string, int, CancellationToken, Task<BitmapImage?>> _thumbnailLoader;
+    private readonly Func<long, string, int, bool, CancellationToken, Task<BitmapImage?>> _thumbnailLoader;
 
     [ObservableProperty]
     private BitmapImage? _thumbnail;
@@ -75,12 +75,29 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
     private int _inflightSize;
     private CancellationTokenSource? _loadCts;
 
+    /// <summary>首屏高优先级加载是否在途；在途期间尺寸回写不取消它，只登记待升级尺寸。</summary>
+    /// <remarks>
+    /// 首屏任务被 WhenAll 等待并据此撤层，若被尺寸回写取消，撤层时位图尚未到位，满屏骨架。
+    /// 故首屏加载期间让位给一次成型，代价是可能先出较低档位图，加载完成后立即补做升级。
+    /// </remarks>
+    private bool _firstScreenLoadInFlight;
+
+    /// <summary>首屏加载期间被推迟的尺寸升级目标；0 表示无待升级。</summary>
+    private int _deferredUpgradeSize;
+
+    /// <summary>加载代次：每次发起新加载递增，旧请求的 finally 据此判断自己是否已被接管。</summary>
+    /// <remarks>
+    /// 被接管的旧请求取消后仍会走 finally，若无条件清 _inflightSize / 首屏标记，
+    /// 会把接管它的新请求状态抹掉，导致后续尺寸回写误判为新请求而再取消一次。
+    /// </remarks>
+    private int _loadGeneration;
+
     /// <summary>初始化列表项视图模型。</summary>
     /// <param name="item">媒体条目。</param>
     /// <param name="thumbnailLoader">缩略图加载委托。</param>
     public MediaItemViewModel(
         MediaItem item,
-        Func<string, int, CancellationToken, Task<BitmapImage?>> thumbnailLoader)
+        Func<long, string, int, bool, CancellationToken, Task<BitmapImage?>> thumbnailLoader)
     {
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(thumbnailLoader);
@@ -374,27 +391,52 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
     /// <summary>按需加载缩略图；目标尺寸未变大、或同尺寸正在加载时跳过。</summary>
     /// <param name="size">显示区高度（逻辑像素），自适应视图即名义行高、网格视图即格子边长。</param>
+    /// <param name="highPriority">是否首屏高优先级：为 true 时在解码闸门中优先准入。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    public async Task EnsureThumbnailAsync(int size, CancellationToken cancellationToken = default)
+    public async Task EnsureThumbnailAsync(
+        int size, bool highPriority = false, CancellationToken cancellationToken = default)
     {
         _requestedThumbnailSize = size;
 
         var target = ResolveDecodeSize();
 
-        // 只升不降，且升幅须超过容差：解码舍入与布局抖动会让目标尺寸小幅上下浮动，
-        // 无条件跟随会造成反复重新解码。置空由调用方主动发起，此处不处理。
-        if (_inflightSize == target
-            || (Thumbnail is not null && target <= _loadedThumbnailSize * UpgradeTolerance))
+        // 已有位图且目标未显著变大时跳过——这是解码完成后的稳态，与在途请求无关。
+        if (Thumbnail is not null && target <= _loadedThumbnailSize * UpgradeTolerance)
         {
             return;
         }
 
-        // 取消上一次未完成的加载，避免快速滚动时旧请求覆盖新结果。
+        // 首屏高优先级加载在途时，布局回写的尺寸升级请求不得取消它：
+        // 首屏任务被 WhenAll 等待并据此撤层，一旦取消，撤层时位图尚未到位，表现为满屏骨架。
+        // 只登记更大的目标，待首屏任务完成后立即补做，既保出图时机又不丢清晰度。
+        if (_firstScreenLoadInFlight && !highPriority)
+        {
+            if (target > _deferredUpgradeSize)
+            {
+                _deferredUpgradeSize = target;
+            }
+
+            return;
+        }
+
+        // 普通请求：同尺寸在途时跳过，避免滚动抖动打爆解码信号量。
+        // 关键例外——首屏高优先级请求永不走此分支：布局 realize 常先于首屏批发起一次同尺寸
+        // 普通请求并设置 _inflightSize，若首屏批因此 early-return，WhenAll 等到的就是一个
+        // 立即完成的空 Task，撤层时真正出图的普通请求仍未完成，表现为满屏骨架（滚动回来才有图）。
+        // 故首屏请求必须接管在途请求、重发高优先级任务，让 WhenAll 等到真正的出图任务。
+        if (!highPriority && _inflightSize == target)
+        {
+            return;
+        }
+
+        // 取消上一次未完成的加载，避免旧请求覆盖新结果。
         // 只取消不释放：下游解码任务仍持有旧 Token，立即释放会在其取消传播路径上
         // 抛 ObjectDisposedException 炸断 WhenAll 提交链；CTS 无内核句柄，交由 GC 回收。
         _loadCts?.Cancel();
         _loadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _inflightSize = target;
+        _firstScreenLoadInFlight = highPriority;
+        var generation = ++_loadGeneration;
 
         // 仅在尚无位图可显示时才退回骨架屏。
         // 已有位图时（升级加载、显示尺寸变化后的重解码）必须保持图片可见：
@@ -407,7 +449,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
         try
         {
-            var bitmap = await _thumbnailLoader(Item.Path, target, _loadCts.Token);
+            var bitmap = await _thumbnailLoader(Item.Id, Item.Path, target, highPriority, _loadCts.Token);
 
             if (bitmap is not null)
             {
@@ -433,10 +475,28 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         }
         finally
         {
-            // 已被更高尺寸的升级加载接手时不复位，避免把新请求的在途标记清掉。
-            if (_inflightSize == target)
+            // 已被后续请求接管时不得清理状态：被取消的旧请求同样会走 finally，
+            // 无条件清 _inflightSize / 首屏标记会把接管它的新请求状态抹掉。
+            if (generation == _loadGeneration)
             {
-                _inflightSize = 0;
+                if (_inflightSize == target)
+                {
+                    _inflightSize = 0;
+                }
+
+                _firstScreenLoadInFlight = false;
+
+                // 首屏任务收口后立即补做被推迟的尺寸升级：此时位图已上屏，
+                // 升级走普通优先级且保留现有位图，不会退回骨架或影响撤层时序。
+                var deferred = _deferredUpgradeSize;
+                _deferredUpgradeSize = 0;
+
+                if (deferred > 0 && Thumbnail is not null && deferred > _loadedThumbnailSize * UpgradeTolerance)
+                {
+                    // 升级是首屏收口后的后台补做，原请求令牌可能已随视图切换取消，
+                    // 故显式传 None——它有自己的 _loadCts 管理生命周期。
+                    _ = EnsureThumbnailAsync(deferred, cancellationToken: CancellationToken.None);
+                }
             }
         }
     }

@@ -1,11 +1,14 @@
 /**
  * 缩略图磁盘缓存集成测试。
- * 职责：验证条目的读写闭环、源文件指纹失效、Invalidate、LRU 容量驱逐与重启恢复。
+ * 职责：验证条目的读写闭环、源文件指纹失效、Invalidate、LRU 容量驱逐与重启后直接命中。
  * 复用约定：与仓储测试共用约定——独立临时目录、真实文件系统、xUnit 每实例独立 fixture。
  * 关键约束：驱逐用例依赖两条目访问序可区分，写入之间必须显式间隔（UtcNow 精度可达同一 tick）；
- *          指纹校验直接操作源文件 mtime，模拟用户编辑媒体文件后的缓存失效。
+ *          指纹校验直接操作源文件 mtime，模拟用户编辑媒体文件后的缓存失效；
+ *          缓存键与源文件路径解耦，改名场景须仍命中同一条目。
  */
 
+using System.Security.Cryptography;
+using System.Text;
 using ZhaiPhotos.Core.Services;
 using Xunit;
 
@@ -14,6 +17,8 @@ namespace ZhaiPhotos.Core.Tests;
 /// <summary>缩略图磁盘缓存集成测试。</summary>
 public sealed class ThumbnailDiskCacheTests : IDisposable
 {
+    private const string CacheKey = "m42";
+
     private readonly string _directory;
     private readonly string _sourcePath;
     private readonly byte[] _payload = Convert.FromHexString("DEADBEEF0102030405060708090A0B0C0D0E0F10");
@@ -48,10 +53,18 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     private string[] EnumerateEntries() =>
         Directory.GetFiles(_directory, "*.px", SearchOption.AllDirectories);
 
+    /// <summary>按缓存键复算条目相对路径，供测试夹具显式调整文件访问时间。</summary>
+    private static string GetEntryRelativePathForTest(string cacheKey, int bucket)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey)), 0, 6);
+
+        return Path.Combine(hash[..2], hash[2..4], $"{bucket}-{hash}.px");
+    }
+
     private async Task<ThumbnailDiskCache> CreateFilledCacheAsync()
     {
         var cache = CreateCache();
-        await cache.StoreAsync(_sourcePath, 256, _payload);
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
 
         return cache;
     }
@@ -61,7 +74,7 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     {
         var cache = await CreateFilledCacheAsync();
 
-        var bytes = await cache.TryGetAsync(_sourcePath, 256);
+        var bytes = await cache.TryGetAsync(CacheKey, _sourcePath, 256);
 
         Assert.NotNull(bytes);
         Assert.Equal(_payload, bytes);
@@ -72,7 +85,20 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     {
         var cache = await CreateFilledCacheAsync();
 
-        Assert.Null(await cache.TryGetAsync(_sourcePath, 512));
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 512));
+    }
+
+    [Fact]
+    public async Task 缓存键独立于源文件路径_改名后仍命中()
+    {
+        var cache = await CreateFilledCacheAsync();
+        var renamed = Path.Combine(_directory, "renamed.jpg");
+        File.Move(_sourcePath, renamed);
+
+        var bytes = await cache.TryGetAsync(CacheKey, renamed, 256);
+
+        Assert.NotNull(bytes);
+        Assert.Equal(_payload, bytes);
     }
 
     [Fact]
@@ -83,7 +109,7 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
         // 模拟用户编辑媒体文件：mtime 变化使指纹失配。
         File.SetLastWriteTimeUtc(_sourcePath, File.GetLastWriteTimeUtc(_sourcePath).AddMinutes(5));
 
-        Assert.Null(await cache.TryGetAsync(_sourcePath, 256));
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
 
         // 失效条目应被即时删除，而非等待 LRU 驱逐。
         Assert.Empty(EnumerateEntries());
@@ -95,7 +121,7 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
         var cache = await CreateFilledCacheAsync();
         File.Delete(_sourcePath);
 
-        Assert.Null(await cache.TryGetAsync(_sourcePath, 256));
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
     }
 
     [Fact]
@@ -103,9 +129,9 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     {
         var cache = await CreateFilledCacheAsync();
 
-        cache.Invalidate(_sourcePath);
+        cache.Invalidate(CacheKey);
 
-        Assert.Null(await cache.TryGetAsync(_sourcePath, 256));
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
         Assert.Empty(EnumerateEntries());
     }
 
@@ -127,16 +153,19 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
         // 单条 16 + 20 = 36 字节；容量只容下一条余量，写入第二条必须驱逐最旧。
         var cache = CreateCache(capacityBytes: 46);
 
-        await cache.StoreAsync(_sourcePath, 256, _payload);
-        await Task.Delay(20);
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
 
+        var firstEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
+        File.SetLastWriteTimeUtc(firstEntry, DateTime.UtcNow.AddMinutes(-10));
+
+        const string secondKey = "m43";
         var secondPath = Path.Combine(_directory, "second.jpg");
         File.WriteAllBytes(secondPath, new byte[64]);
 
-        await cache.StoreAsync(secondPath, 256, _payload);
+        await cache.StoreAsync(secondKey, secondPath, 256, _payload);
 
-        Assert.Null(await cache.TryGetAsync(_sourcePath, 256));
-        Assert.NotNull(await cache.TryGetAsync(secondPath, 256));
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
+        Assert.NotNull(await cache.TryGetAsync(secondKey, secondPath, 256));
     }
 
     [Fact]
@@ -144,21 +173,20 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     {
         var cache = CreateCache(capacityBytes: 1024);
 
-        await cache.StoreAsync(_sourcePath, 256, _payload);
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
 
-        Assert.NotNull(await cache.TryGetAsync(_sourcePath, 256));
+        Assert.NotNull(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
     }
 
     [Fact]
-    public async Task 重建实例后_经初始化恢复命中()
+    public async Task 重建实例后_无需初始化直接命中()
     {
         var first = await CreateFilledCacheAsync();
 
-        // 模拟应用重启：新实例指向同一目录，先扫描再读。
+        // 模拟应用重启：新实例指向同一目录，无启动扫描也能按稳定键直接命中。
         var second = CreateCache();
-        await second.InitializeAsync();
 
-        var bytes = await second.TryGetAsync(_sourcePath, 256);
+        var bytes = await second.TryGetAsync(CacheKey, _sourcePath, 256);
 
         Assert.NotNull(bytes);
         Assert.Equal(_payload, bytes);
@@ -166,43 +194,13 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     }
 
     [Fact]
-    public async Task 初始化前_按哈希直接查盘命中()
-    {
-        var cache = await CreateFilledCacheAsync();
-        var fresh = CreateCache();
-
-        // 新实例尚未 InitializeAsync：内存表为空，但按路径哈希可直接查盘，
-        // 重启后首屏无需等待全量桶目录枚举即可命中已有成品。
-        var bytes = await fresh.TryGetAsync(_sourcePath, 256);
-
-        Assert.NotNull(bytes);
-        Assert.Equal(_payload, bytes);
-        GC.KeepAlive(cache);
-    }
-
-    [Fact]
-    public async Task 初始化前_直接查盘也校验源文件指纹()
-    {
-        var cache = await CreateFilledCacheAsync();
-        var fresh = CreateCache();
-
-        // 直接查盘不能绕过指纹校验：源文件编辑后旧条目仍须按 miss 处理。
-        File.SetLastWriteTimeUtc(_sourcePath, File.GetLastWriteTimeUtc(_sourcePath).AddMinutes(5));
-
-        Assert.Null(await fresh.TryGetAsync(_sourcePath, 256));
-        GC.KeepAlive(cache);
-    }
-
-    [Fact]
-    public async Task 残留零字节条目_初始化时被清除()
+    public async Task 残留零字节条目_读取时按损坏清理()
     {
         var cache = await CreateFilledCacheAsync();
         var entryFile = EnumerateEntries().Single();
         File.WriteAllText(entryFile, string.Empty);
 
-        var second = CreateCache();
-        await second.InitializeAsync();
-
+        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
         Assert.Empty(EnumerateEntries());
     }
 
@@ -212,9 +210,9 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
         var cache = CreateCache();
         var missingPath = Path.Combine(_directory, "missing.jpg");
 
-        await cache.StoreAsync(missingPath, 256, _payload);
+        await cache.StoreAsync(CacheKey, missingPath, 256, _payload);
 
         Assert.Empty(EnumerateEntries());
-        Assert.Null(await cache.TryGetAsync(missingPath, 256));
+        Assert.Null(await cache.TryGetAsync(CacheKey, missingPath, 256));
     }
 }
