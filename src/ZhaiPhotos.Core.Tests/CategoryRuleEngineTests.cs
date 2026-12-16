@@ -1,6 +1,6 @@
 /**
  * 正则分类规则引擎的单元测试（M5）。
- * 职责：覆盖优先级排序、短路匹配、大小写、匹配目标与启停，并重点守护 ReDoS 四道防线。
+ * 职责：覆盖多规则独立累积全部命中分类、优先级排序、大小写、匹配目标与启停，并重点守护 ReDoS 四道防线。
  * 复用约定：纯逻辑测试，不依赖数据库与文件系统。
  * 关键约束：ReDoS 相关用例必须保留——超时规则被跳过而非卡死、非法正则被拒绝、
  *          超长输入被截断、批量总时限生效。这些是防止用户一条正则拖死索引线程的唯一保障。
@@ -24,8 +24,8 @@ public sealed class CategoryRuleEngineTests
 
         var result = CategoryRuleEngine.Match(item, Compile(rules));
 
-        Assert.Equal(100, result.CategoryId);
-        Assert.Equal(1, result.MatchedRuleId);
+        Assert.Equal(1, result.MediaId);
+        Assert.Equal([100], result.CategoryIds);
     }
 
     [Fact]
@@ -36,11 +36,40 @@ public sealed class CategoryRuleEngineTests
 
         var result = CategoryRuleEngine.Match(item, Compile(rules));
 
-        Assert.Null(result.CategoryId);
+        Assert.Empty(result.CategoryIds);
     }
 
     [Fact]
-    public void MatchBatch_多条规则_按优先级取最高者()
+    public void Match_命中多条规则_独立收集全部分类()
+    {
+        var rules = new[]
+        {
+            CreateRule(1, 100, @"IMG_", priority: 1),
+            CreateRule(2, 200, @"IMG_\d{4}", priority: 10)
+        };
+
+        // 不再命中即停止：首条规则命中后，后续规则仍继续参与并贡献分类。
+        var result = CategoryRuleEngine.Match(CreateItem(1, "IMG_2026.jpg"), Compile(rules));
+
+        Assert.Equal([100, 200], result.CategoryIds);
+    }
+
+    [Fact]
+    public void Match_多条规则命中同一分类_结果去重()
+    {
+        var rules = new[]
+        {
+            CreateRule(1, 100, @"IMG_", priority: 1),
+            CreateRule(2, 100, @"\d{4}", priority: 2)
+        };
+
+        var result = CategoryRuleEngine.Match(CreateItem(1, "IMG_2026.jpg"), Compile(rules));
+
+        Assert.Equal([100], result.CategoryIds);
+    }
+
+    [Fact]
+    public void MatchBatch_多条规则_按优先级顺序返回全部分类()
     {
         var rules = new[]
         {
@@ -50,12 +79,11 @@ public sealed class CategoryRuleEngineTests
 
         var (_, results) = CategoryRuleEngine.MatchBatch([CreateItem(1, "IMG_2026.jpg")], rules);
 
-        Assert.Equal(200, results[0].CategoryId);
-        Assert.Equal(2, results[0].MatchedRuleId);
+        Assert.Equal([200, 100], results[0].CategoryIds);
     }
 
     [Fact]
-    public void MatchBatch_优先级相同_按编号升序取靠前者()
+    public void MatchBatch_优先级相同_按编号升序排列命中分类()
     {
         var rules = new[]
         {
@@ -65,7 +93,7 @@ public sealed class CategoryRuleEngineTests
 
         var (_, results) = CategoryRuleEngine.MatchBatch([CreateItem(1, "IMG_2026.jpg")], rules);
 
-        Assert.Equal(200, results[0].CategoryId);
+        Assert.Equal([200, 500], results[0].CategoryIds);
     }
 
     [Fact]
@@ -75,7 +103,7 @@ public sealed class CategoryRuleEngineTests
 
         var (report, results) = CategoryRuleEngine.MatchBatch([CreateItem(1, "IMG_2026.jpg")], rules);
 
-        Assert.Null(results[0].CategoryId);
+        Assert.Empty(results[0].CategoryIds);
         Assert.Equal(0, report.MatchedCount);
     }
 
@@ -87,7 +115,7 @@ public sealed class CategoryRuleEngineTests
 
         var result = CategoryRuleEngine.Match(item, Compile(rules));
 
-        Assert.Equal(100, result.CategoryId);
+        Assert.Equal([100], result.CategoryIds);
     }
 
     [Fact]
@@ -95,8 +123,8 @@ public sealed class CategoryRuleEngineTests
     {
         var rules = new[] { CreateRule(1, 100, @"^\.png$", target: RuleMatchTarget.Extension) };
 
-        Assert.Equal(100, CategoryRuleEngine.Match(CreateItem(1, "a.png"), Compile(rules)).CategoryId);
-        Assert.Null(CategoryRuleEngine.Match(CreateItem(2, "a.jpg"), Compile(rules)).CategoryId);
+        Assert.Equal([100], CategoryRuleEngine.Match(CreateItem(1, "a.png"), Compile(rules)).CategoryIds);
+        Assert.Empty(CategoryRuleEngine.Match(CreateItem(2, "a.jpg"), Compile(rules)).CategoryIds);
     }
 
     [Fact]
@@ -105,8 +133,8 @@ public sealed class CategoryRuleEngineTests
         var caseSensitive = new[] { CreateRule(1, 100, @"^IMG", isCaseSensitive: true) };
         var insensitive = new[] { CreateRule(2, 200, @"^IMG", isCaseSensitive: false) };
 
-        Assert.Null(CategoryRuleEngine.Match(CreateItem(1, "img_1.jpg"), Compile(caseSensitive)).CategoryId);
-        Assert.Equal(200, CategoryRuleEngine.Match(CreateItem(1, "img_1.jpg"), Compile(insensitive)).CategoryId);
+        Assert.Empty(CategoryRuleEngine.Match(CreateItem(1, "img_1.jpg"), Compile(caseSensitive)).CategoryIds);
+        Assert.Equal([200], CategoryRuleEngine.Match(CreateItem(1, "img_1.jpg"), Compile(insensitive)).CategoryIds);
     }
 
     [Fact]
@@ -118,7 +146,7 @@ public sealed class CategoryRuleEngineTests
         var result = CategoryRuleEngine.Match(CreateItem(1, longName), Compile(rules));
 
         // 文本被截断到 4096 字符，尾部内容不参与匹配，故不命中；关键是不得抛异常或卡死。
-        Assert.Null(result.CategoryId);
+        Assert.Empty(result.CategoryIds);
     }
 
     [Fact]
@@ -167,7 +195,7 @@ public sealed class CategoryRuleEngineTests
             rules,
             TimeSpan.FromSeconds(10));
 
-        Assert.Equal(200, results[0].CategoryId);
+        Assert.Equal([200], results[0].CategoryIds);
     }
 
     [Fact]
@@ -209,6 +237,62 @@ public sealed class CategoryRuleEngineTests
         Assert.Contains("过长", result.ErrorMessage, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(RuleMatchMode.StartsWith, "weibo-", "^(weibo-)")]
+    [InlineData(RuleMatchMode.EndsWith, "weibo-", "(weibo-)$")]
+    [InlineData(RuleMatchMode.Contains, "weibo-", "(weibo-)")]
+    [InlineData(RuleMatchMode.StartsWith, "  weibo-  ", "^(weibo-)")]
+    [InlineData(RuleMatchMode.StartsWith, "a.b+c", @"^(a\.b\+c)")]
+    [InlineData(RuleMatchMode.Regex, @"^weibo-", "^weibo-")]
+    public void BuildPattern_按匹配方式生成最终正则(
+        RuleMatchMode mode,
+        string text,
+        string expected)
+    {
+        Assert.Equal(expected, CategoryRuleHelper.BuildPattern(mode, text));
+    }
+
+    [Fact]
+    public void Match_便捷模式生成的正则_按开头匹配()
+    {
+        var pattern = CategoryRuleHelper.BuildPattern(RuleMatchMode.StartsWith, "weibo-");
+        var rules = new[] { CreateRule(1, 100, pattern) };
+
+        Assert.Equal([100], CategoryRuleEngine.Match(CreateItem(1, "weibo-1.jpg"), Compile(rules)).CategoryIds);
+        Assert.Empty(CategoryRuleEngine.Match(CreateItem(2, "xweibo-1.jpg"), Compile(rules)).CategoryIds);
+    }
+
+    [Theory]
+    [InlineData(RuleMatchMode.StartsWith)]
+    [InlineData(RuleMatchMode.EndsWith)]
+    [InlineData(RuleMatchMode.Contains)]
+    [InlineData(RuleMatchMode.Regex)]
+    public void ValidateMatch_空白输入_校验失败(RuleMatchMode mode)
+    {
+        var result = CategoryRuleHelper.ValidateMatch(mode, "  ");
+
+        Assert.False(result.IsValid);
+        Assert.Contains("不能为空", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ValidateMatch_便捷模式字面量_通过校验()
+    {
+        var result = CategoryRuleHelper.ValidateMatch(RuleMatchMode.StartsWith, "weibo-");
+
+        Assert.True(result.IsValid);
+        Assert.Equal(string.Empty, result.ErrorMessage);
+    }
+
+    [Fact]
+    public void ValidateMatch_正则模式非法语法_校验失败()
+    {
+        var result = CategoryRuleHelper.ValidateMatch(RuleMatchMode.Regex, @"([a-z");
+
+        Assert.False(result.IsValid);
+        Assert.Contains("无效", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void BuildRegex_强制设置匹配超时()
     {
@@ -231,7 +315,23 @@ public sealed class CategoryRuleEngineTests
         // 不挂起且有结果；该规则被标记为危险，且本次不产生归类（即被跳过）。
         Assert.Equal(1, result.MediaId);
         Assert.True(compiled[0].IsDangerous);
-        Assert.Null(result.CategoryId);
+        Assert.Empty(result.CategoryIds);
+    }
+
+    [Fact]
+    public void Match_超时规则被跳过后_继续独立匹配后续规则()
+    {
+        var rules = new[]
+        {
+            CreateRule(1, 100, @"(a+)+$", priority: 2),
+            CreateRule(2, 200, @"^a", priority: 1)
+        };
+        var compiled = Compile(rules);
+
+        var result = CategoryRuleEngine.Match(CreateItem(1, new string('a', 30) + "!"), compiled);
+
+        Assert.True(compiled[0].IsDangerous);
+        Assert.Equal([200], result.CategoryIds);
     }
 
     private static List<CompiledRule> Compile(IEnumerable<CategoryRule> rules) =>

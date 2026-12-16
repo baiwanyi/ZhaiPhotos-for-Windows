@@ -3,11 +3,13 @@
  * 职责：把索引库中的用户数据（收藏与评分、收藏分组、分类与规则、条目分类归属、扫描源）
  *      导出为单个 JSON 数据包，并按「合并、导入文件为准」的策略导入回索引库。
  * 复用约定：条目以 media_items.path 匹配（COLLATE NOCASE，兼容盘符大小写差异）、
- *          分类与分组按名称合并；导出写入沿用「临时文件 + 原子替换」；
+ *          分类与分组按名称合并；条目可归入多个分类，按 media_item_categories 关联表逐对导出；
+ *          导出写入沿用「临时文件 + 原子替换」；
  *          动态 IN 子句的参数名由序号生成，全部走参数绑定。
  * 关键约束：导入整体落在单事务内，任一步失败即回滚，杜绝「导入一半」的脏状态；
- *          规则正则导入前必须过 CategoryRuleHelper.ValidatePattern——损坏或恶意备份
- *          不得把灾难性回溯的正则灌进库（ReDoS）；
+ *          导入条目分类归属时，备份中出现的条目以其全部分类替换原有关联，未出现条目保持原状；
+ *          规则导入按 match_mode + match_text 重建最终正则，并经 CategoryRuleHelper.ValidateMatch 校验——
+ *          损坏或恶意备份不得把灾难性回溯的正则灌进库（ReDoS）；
  *          收藏取并集（只置位、不清除本地收藏），评分只升不降：导入是「补齐 + 更新」
  *          而非快照还原，覆盖式回写会丢用户数据；
  *          备份文件不含任何凭据（Web 密码哈希绑定本机用户，跨机导入必然失效）。
@@ -461,22 +463,37 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
                 continue;
             }
 
-            // 安全闸门：正则来自外部文件，必须校验（超长、语法错误、灾难性回溯一律拒绝）。
-            if (!CategoryRuleHelper.ValidatePattern(rule.Pattern).IsValid)
+            // 旧备份没有 match_mode/match_text 字段：按正则模式处理，原 pattern 即原始输入。
+            var matchMode = rule.MatchMode;
+            var matchText = rule.MatchText;
+
+            if (matchMode == RuleMatchMode.Regex && string.IsNullOrWhiteSpace(matchText))
+            {
+                matchText = rule.Pattern;
+            }
+
+            // 安全闸门：来自外部文件的匹配内容必须校验（超长、语法错误、灾难性回溯一律拒绝）。
+            if (!CategoryRuleHelper.ValidateMatch(matchMode, matchText).IsValid)
             {
                 skipped++;
                 continue;
             }
 
-            var key = BuildRuleKey(rule.Name, rule.Pattern, (int)rule.Target);
+            var normalizedText = matchText.Trim();
+            var pattern = CategoryRuleHelper.BuildPattern(matchMode, normalizedText);
+            var key = BuildRuleKey(rule.Name, pattern, (int)rule.Target);
 
             if (existing.TryGetValue(key, out var id))
             {
                 using var update = connection.CreateCommand();
                 update.Transaction = transaction;
                 update.CommandText =
-                    "UPDATE category_rules SET category_id = @category_id, is_enabled = @is_enabled, "
+                    "UPDATE category_rules SET pattern = @pattern, match_mode = @match_mode, match_text = @match_text, "
+                    + "category_id = @category_id, is_enabled = @is_enabled, "
                     + "priority = @priority, is_case_sensitive = @is_case_sensitive WHERE id = @id;";
+                update.Parameters.AddWithValue("@pattern", pattern);
+                update.Parameters.AddWithValue("@match_mode", (int)matchMode);
+                update.Parameters.AddWithValue("@match_text", normalizedText);
                 update.Parameters.AddWithValue("@category_id", categoryId);
                 update.Parameters.AddWithValue("@is_enabled", rule.IsEnabled ? 1 : 0);
                 update.Parameters.AddWithValue("@priority", rule.Priority);
@@ -492,10 +509,12 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
             insert.Transaction = transaction;
             insert.CommandText =
                 "INSERT INTO category_rules "
-                + "(name, pattern, category_id, target, is_enabled, priority, is_case_sensitive) "
-                + "VALUES (@name, @pattern, @category_id, @target, @is_enabled, @priority, @is_case_sensitive);";
+                + "(name, pattern, match_mode, match_text, category_id, target, is_enabled, priority, is_case_sensitive) "
+                + "VALUES (@name, @pattern, @match_mode, @match_text, @category_id, @target, @is_enabled, @priority, @is_case_sensitive);";
             insert.Parameters.AddWithValue("@name", rule.Name);
-            insert.Parameters.AddWithValue("@pattern", rule.Pattern);
+            insert.Parameters.AddWithValue("@pattern", pattern);
+            insert.Parameters.AddWithValue("@match_mode", (int)matchMode);
+            insert.Parameters.AddWithValue("@match_text", normalizedText);
             insert.Parameters.AddWithValue("@category_id", categoryId);
             insert.Parameters.AddWithValue("@target", (int)rule.Target);
             insert.Parameters.AddWithValue("@is_enabled", rule.IsEnabled ? 1 : 0);
@@ -668,6 +687,10 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         ResolvedMediaIds mediaIds,
         CancellationToken cancellationToken)
     {
+        // 先按条目聚合备份中的全部分类，再整体替换：同一条目可归入多个分类，
+        // 备份中出现的路径以其分类集合为准，未出现的路径保持原有归属不变。
+        var pending = new Dictionary<long, HashSet<long>>();
+
         foreach (var entry in itemCategories)
         {
             if (!categoryIds.TryGetValue(entry.Category ?? string.Empty, out var categoryId)
@@ -676,13 +699,45 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
                 continue;
             }
 
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "UPDATE media_items SET category_id = @category_id WHERE id = @id;";
-            command.Parameters.AddWithValue("@category_id", categoryId);
-            command.Parameters.AddWithValue("@id", mediaId);
+            if (!pending.TryGetValue(mediaId, out var categorySet))
+            {
+                categorySet = [];
+                pending[mediaId] = categorySet;
+            }
 
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            categorySet.Add(categoryId);
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        using var clearCommand = connection.CreateCommand();
+        clearCommand.Transaction = transaction;
+        clearCommand.CommandText = "DELETE FROM media_item_categories WHERE media_id = @media_id;";
+        var clearIdParam = clearCommand.Parameters.Add("@media_id", SqliteType.Integer);
+
+        using var insertCommand = connection.CreateCommand();
+        insertCommand.Transaction = transaction;
+        insertCommand.CommandText =
+            "INSERT OR IGNORE INTO media_item_categories (media_id, category_id) "
+            + "VALUES (@media_id, @category_id);";
+        var insertIdParam = insertCommand.Parameters.Add("@media_id", SqliteType.Integer);
+        var categoryParam = insertCommand.Parameters.Add("@category_id", SqliteType.Integer);
+
+        foreach (var (mediaId, categorySet) in pending)
+        {
+            clearIdParam.Value = mediaId;
+            await clearCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            insertIdParam.Value = mediaId;
+
+            foreach (var categoryId in categorySet)
+            {
+                categoryParam.Value = categoryId;
+                await insertCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -754,7 +809,8 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         SqliteRowMapper.ReadAllAsync(
             connection,
             """
-            SELECT r.name, r.pattern, c.name, r.target, r.is_enabled, r.priority, r.is_case_sensitive
+            SELECT r.name, r.pattern, c.name, r.target, r.is_enabled, r.priority, r.is_case_sensitive,
+                   r.match_mode, r.match_text
               FROM category_rules AS r
               INNER JOIN categories AS c ON c.id = r.category_id
              ORDER BY r.priority DESC, r.name;
@@ -767,7 +823,9 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
                 Target = (RuleMatchTarget)reader.GetInt32(3),
                 IsEnabled = reader.GetInt32(4) != 0,
                 Priority = reader.GetInt32(5),
-                IsCaseSensitive = reader.GetInt32(6) != 0
+                IsCaseSensitive = reader.GetInt32(6) != 0,
+                MatchMode = (RuleMatchMode)reader.GetInt32(7),
+                MatchText = reader.GetString(8)
             },
             cancellationToken);
 
@@ -828,9 +886,10 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
             connection,
             """
             SELECT m.path, c.name
-              FROM media_items AS m
-              INNER JOIN categories AS c ON c.id = m.category_id
-             ORDER BY m.path;
+              FROM media_item_categories AS mic
+              INNER JOIN media_items AS m ON m.id = mic.media_id
+              INNER JOIN categories AS c ON c.id = mic.category_id
+             ORDER BY m.path, c.name;
             """,
             reader => new BackupItemCategory
             {

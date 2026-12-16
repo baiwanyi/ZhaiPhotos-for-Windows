@@ -1,10 +1,12 @@
 /**
  * 分类与分类规则模型（M5）。
  * 职责：描述「分类」实体与「正则匹配规则」，供规则引擎按文件名自动归类。
- * 复用约定：Pattern 一律经 Regex 编译并强制设置匹配超时，杜绝灾难性回溯；
- *          规则命中采用「首个命中即停止」的短路策略，优先级数值越大越先匹配。
- * 关键约束：Pattern 来自用户输入，属不可信数据，必须经 ValidatePattern 校验后才允许入库，
+ * 复用约定：规则以 MatchMode + MatchText 记录用户输入，由 BuildPattern 生成最终正则存入 Pattern；
+ *          Pattern 一律经 Regex 编译并强制设置匹配超时，杜绝灾难性回溯；
+ *          规则彼此独立、全部参与匹配，命中多个规则时条目归入多个分类（同一分类去重）。
+ * 关键约束：Pattern 来自用户输入，属不可信数据，必须经 ValidateMatch / ValidatePattern 校验后才允许入库，
  *          否则一个会回溯的正则就能把索引线程卡死（ReDoS）；
+ *          便捷匹配模式对 MatchText 做字面量转义，仅 Regex 模式按原样正则处理；
  *          分类被删除时其下规则须级联删除，数据库已通过外键 ON DELETE CASCADE 保证。
  */
 
@@ -44,17 +46,39 @@ public enum RuleMatchTarget
     Extension = 2
 }
 
+/// <summary>规则的匹配方式。</summary>
+public enum RuleMatchMode
+{
+    /// <summary>匹配开头（字面量内容，等价于 ^(内容)）。</summary>
+    StartsWith = 0,
+
+    /// <summary>匹配结尾（字面量内容，等价于 (内容)$）。</summary>
+    EndsWith = 1,
+
+    /// <summary>匹配任意位置（字面量内容，等价于 (内容)）。</summary>
+    Contains = 2,
+
+    /// <summary>使用正则表达式（MatchText 即最终正则）。</summary>
+    Regex = 3
+}
+
 /// <summary>正则分类规则。</summary>
 public sealed record CategoryRule
 {
     /// <summary>数据库主键；未入库为 0。</summary>
     public long Id { get; init; }
 
-    /// <summary>规则名称。</summary>
+    /// <summary>规则名称；保存时自动与最终正则保持一致，不在界面展示。</summary>
     public string Name { get; init; } = string.Empty;
 
-    /// <summary>正则表达式。</summary>
+    /// <summary>最终用于匹配的正则表达式。</summary>
     public string Pattern { get; init; } = string.Empty;
+
+    /// <summary>匹配方式；决定 MatchText 如何转换为最终正则。</summary>
+    public RuleMatchMode MatchMode { get; init; } = RuleMatchMode.Regex;
+
+    /// <summary>用户输入的原始匹配内容；Regex 模式下即完整正则。</summary>
+    public string MatchText { get; init; } = string.Empty;
 
     /// <summary>命中后归入的分类主键。</summary>
     public long CategoryId { get; init; }
@@ -92,6 +116,39 @@ public static class CategoryRuleHelper
 
     /// <summary>正则表达式的最大长度；超长模式难以审计且易触发回溯。</summary>
     public const int MaxPatternLength = 500;
+
+    /// <summary>按匹配方式与原始输入生成最终正则。</summary>
+    /// <param name="mode">匹配方式。</param>
+    /// <param name="text">用户输入的原始匹配内容或正则。</param>
+    /// <returns>最终用于匹配的正则表达式。</returns>
+    public static string BuildPattern(RuleMatchMode mode, string? text)
+    {
+        var input = text?.Trim() ?? string.Empty;
+
+        return mode switch
+        {
+            RuleMatchMode.StartsWith => $"^({Regex.Escape(input)})",
+            RuleMatchMode.EndsWith => $"({Regex.Escape(input)})$",
+            RuleMatchMode.Contains => $"({Regex.Escape(input)})",
+            _ => input
+        };
+    }
+
+    /// <summary>按匹配方式校验原始输入，并校验生成的最终正则是否安全可用。</summary>
+    /// <param name="mode">匹配方式。</param>
+    /// <param name="text">用户输入的原始匹配内容或正则。</param>
+    /// <returns>校验结果。</returns>
+    public static CategoryRule.ValidationResult ValidateMatch(RuleMatchMode mode, string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return new CategoryRule.ValidationResult(
+                false,
+                mode == RuleMatchMode.Regex ? "正则表达式不能为空。" : "匹配内容不能为空。");
+        }
+
+        return ValidatePattern(BuildPattern(mode, text));
+    }
 
     /// <summary>校验正则是否可安全使用。</summary>
     /// <param name="pattern">待校验的正则表达式。</param>

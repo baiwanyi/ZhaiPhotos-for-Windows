@@ -205,6 +205,110 @@ public sealed class SqliteMediaItemRepositoryTests : IDisposable
     }
 
     [Fact]
+    public async Task SchemaV10_分类关联表与索引存在_旧单分类列已移除()
+    {
+        using var connection = new SqliteConnection(_initializer.ConnectionString);
+        await connection.OpenAsync();
+
+        using (var tableCommand = connection.CreateCommand())
+        {
+            tableCommand.CommandText =
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'media_item_categories';";
+            Assert.Equal(1L, Assert.IsType<long>(await tableCommand.ExecuteScalarAsync()));
+        }
+
+        using (var indexCommand = connection.CreateCommand())
+        {
+            indexCommand.CommandText =
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                + "AND name = 'ix_media_item_categories_category';";
+            Assert.Equal(1L, Assert.IsType<long>(await indexCommand.ExecuteScalarAsync()));
+        }
+
+        using (var columnCommand = connection.CreateCommand())
+        {
+            columnCommand.CommandText =
+                "SELECT name FROM pragma_table_info('media_items') WHERE name = 'category_id';";
+            Assert.Null(await columnCommand.ExecuteScalarAsync());
+        }
+
+        using (var legacyIndexCommand = connection.CreateCommand())
+        {
+            legacyIndexCommand.CommandText =
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                + "AND name = 'ix_media_items_category';";
+            Assert.Equal(0L, Assert.IsType<long>(await legacyIndexCommand.ExecuteScalarAsync()));
+        }
+    }
+
+    [Fact]
+    public async Task SchemaV10_存量单分类数据_迁移到多分类关联表()
+    {
+        var legacyPath = Path.Combine(
+            Path.GetTempPath(),
+            "ZhaiPhotos.Tests",
+            $"{Guid.NewGuid():N}.db");
+
+        try
+        {
+            using (var connection = new SqliteConnection(
+                       new SqliteConnectionStringBuilder { DataSource = legacyPath }.ToString()))
+            {
+                await connection.OpenAsync();
+
+                foreach (var migration in SchemaMigrations.All.Where(m => m.Version <= 9))
+                {
+                    foreach (var statement in migration.Statements)
+                    {
+                        using var migrate = connection.CreateCommand();
+                        migrate.CommandText = statement;
+                        await migrate.ExecuteNonQueryAsync();
+                    }
+                }
+
+                using var seed = connection.CreateCommand();
+                seed.CommandText = """
+                    INSERT INTO categories (id, name, sort_order, is_enabled) VALUES (7, '旧分类', 1, 1);
+                    INSERT INTO media_items (
+                        path, file_name, directory, kind, file_size,
+                        created_utc, modified_utc, indexed_utc, category_id)
+                    VALUES (
+                        'D:\Lib\a.jpg', 'a.jpg', 'D:\Lib', 0, 1024,
+                        '1970-01-01T00:00:00.0000000+00:00',
+                        '1970-01-01T00:00:00.0000000+00:00',
+                        '1970-01-01T00:00:00.0000000+00:00', 7);
+                    PRAGMA user_version = 9;
+                    """;
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            SqliteConnection.ClearAllPools();
+
+            var initializer = new SqliteDatabaseInitializer(legacyPath);
+            initializer.Initialize();
+            var repository = new SqliteMediaItemRepository(initializer.ConnectionString);
+
+            var item = Assert.Single(await repository.QueryAsync(new MediaQuery()));
+
+            Assert.Equal([7], item.CategoryIds);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+
+            foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+            {
+                var file = legacyPath + suffix;
+
+                if (File.Exists(file))
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public async Task QueryAsync_目录过滤_命中自身与子目录条目()
     {
         await _repository.UpsertBatchAsync([

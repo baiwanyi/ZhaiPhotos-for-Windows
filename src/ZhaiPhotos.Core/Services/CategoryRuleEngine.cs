@@ -1,7 +1,8 @@
 /**
  * 正则分类规则引擎（M5）。
- * 职责：按优先级顺序用已启用规则匹配媒体条目，命中即归入对应分类。
- * 复用约定：规则在每次批量匹配前编译一次并复用；匹配顺序为优先级降序、编号升序，保证结果稳定。
+ * 职责：用全部已启用规则独立匹配媒体条目，收集命中的全部分类主键。
+ * 复用约定：规则在每次批量匹配前编译一次并复用；按优先级降序、编号升序遍历确定输出顺序，
+ *          但不再命中断路，所有规则都会执行，命中多个规则时条目归入多个分类。
  * 关键约束：ReDoS 防护为强制要求，四道防线缺一不可——
  *          ① 正则构造时强制 MatchTimeout；② 超时捕获后判定该规则为危险并跳过；
  *          ③ 整批匹配设有总时限，超时即中断；④ 待匹配文本长度截断，不喂入超长输入。
@@ -14,11 +15,14 @@ using ZhaiPhotos.Core.Models;
 
 namespace ZhaiPhotos.Core.Services;
 
-/// <summary>单条规则的匹配结果。</summary>
+/// <summary>单条条目经全部规则匹配后的结果。</summary>
 /// <param name="MediaId">媒体条目主键。</param>
-/// <param name="CategoryId">命中的分类主键；未命中为 null。</param>
-/// <param name="MatchedRuleId">命中的规则主键；未命中为 null。</param>
-public sealed record RuleMatchResult(long MediaId, long? CategoryId, long? MatchedRuleId);
+/// <param name="CategoryIds">命中规则对应的分类主键集合（去重，按规则顺序排列；无命中为空）。</param>
+public sealed record RuleMatchResult(long MediaId, IReadOnlyList<long> CategoryIds)
+{
+    /// <summary>是否命中至少一条规则。</summary>
+    public bool IsMatched => CategoryIds.Count > 0;
+}
 
 /// <summary>批量匹配的汇总报告。</summary>
 /// <param name="ProcessedCount">已处理条目数。</param>
@@ -38,7 +42,7 @@ public sealed class CategoryRuleEngine
 
     private static readonly TimeSpan DefaultBatchTimeout = TimeSpan.FromSeconds(30);
 
-    /// <summary>按规则集匹配单个条目。</summary>
+    /// <summary>按规则集匹配单个条目；所有规则独立执行并收集全部命中分类。</summary>
     /// <param name="item">媒体条目。</param>
     /// <param name="compiledRules">已按优先级排序并编译好的规则。</param>
     /// <param name="batchDeadline">整批时限的停止计时器；超时即提前结束本条匹配。</param>
@@ -50,6 +54,8 @@ public sealed class CategoryRuleEngine
         TimeSpan batchTimeout = default)
     {
         ArgumentNullException.ThrowIfNull(item);
+
+        var categoryIds = new List<long>();
 
         foreach (var compiled in compiledRules)
         {
@@ -80,10 +86,11 @@ public sealed class CategoryRuleEngine
 
             try
             {
-                // 首个命中即短路返回，避免对全部规则做无谓匹配。
-                if (compiled.Regex.IsMatch(text))
+                // 规则彼此独立：命中后不回退、不中断，继续检查后续规则累积全部命中分类。
+                if (compiled.Regex.IsMatch(text)
+                    && !categoryIds.Contains(compiled.Rule.CategoryId))
                 {
-                    return new RuleMatchResult(item.Id, compiled.Rule.CategoryId, compiled.Rule.Id);
+                    categoryIds.Add(compiled.Rule.CategoryId);
                 }
             }
             catch (RegexMatchTimeoutException)
@@ -93,7 +100,7 @@ public sealed class CategoryRuleEngine
             }
         }
 
-        return new RuleMatchResult(item.Id, null, null);
+        return new RuleMatchResult(item.Id, categoryIds);
     }
 
     /// <summary>批量匹配条目。</summary>
@@ -133,7 +140,7 @@ public sealed class CategoryRuleEngine
             var result = Match(item, compiledRules, stopwatch, limit);
             results.Add(result);
 
-            if (result.CategoryId.HasValue)
+            if (result.IsMatched)
             {
                 matched++;
             }
@@ -146,7 +153,7 @@ public sealed class CategoryRuleEngine
             results);
     }
 
-    /// <summary>筛选已启用规则、按优先级排序并编译。</summary>
+    /// <summary>筛选已启用规则、按优先级排序并编译；排序只影响结果中分类的收集顺序。</summary>
     private static List<CompiledRule> CompileRules(IReadOnlyList<CategoryRule> rules)
     {
         var compiled = new List<CompiledRule>(rules.Count);

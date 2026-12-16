@@ -2,9 +2,10 @@
  * 分类规则的 SQLite 仓储实现。
  * 职责：实现规则增删改查、启停切换、优先级重排与匹配结果批量写回。
  * 复用约定：全部使用参数化查询；时间以 ISO8601 往返格式存取；IN 子句参数名由序号生成，不含外部数据。
- * 关键约束：ApplyMatches 必须把未命中的条目显式置空，否则规则调整后旧分类不会撤销；
+ * 关键约束：ApplyMatches 必须替换条目的全部分类关联，未命中的条目显式清空，否则规则调整后旧分类不会撤销；
  *          优先级重排须在单事务内完成，中途失败会留下乱序的规则集合；
- *          已启用规则须 Join 分类过滤禁用分类，分类禁用即其下规则全部退出匹配。
+ *          已启用规则须 Join 分类过滤禁用分类，分类禁用即其下规则全部退出匹配；
+ *          match_mode/match_text 必须与 pattern 同步读写，编辑表单依赖二者还原用户输入。
  */
 
 using Microsoft.Data.Sqlite;
@@ -18,7 +19,7 @@ namespace ZhaiPhotos.Data.Repositories;
 public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
 {
     private const string SelectColumns = """
-        SELECT id, name, pattern, category_id, target, is_enabled, priority, is_case_sensitive
+        SELECT id, name, pattern, category_id, target, is_enabled, priority, is_case_sensitive, match_mode, match_text
         FROM category_rules
         """;
 
@@ -55,7 +56,8 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
         // Join 分类过滤禁用分类：分类禁用即其下全部规则退出匹配，规则自身开关仍是第一道筛选。
         using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT r.id, r.name, r.pattern, r.category_id, r.target, r.is_enabled, r.priority, r.is_case_sensitive
+            SELECT r.id, r.name, r.pattern, r.category_id, r.target, r.is_enabled, r.priority,
+                   r.is_case_sensitive, r.match_mode, r.match_text
             FROM category_rules AS r
             INNER JOIN categories AS c ON c.id = r.category_id
             WHERE r.is_enabled = 1 AND c.is_enabled = 1
@@ -78,10 +80,10 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
         using var command = connection.CreateCommand();
         command.CommandText = """
             INSERT INTO category_rules
-                (name, pattern, category_id, target, is_enabled, priority, is_case_sensitive)
+                (name, pattern, match_mode, match_text, category_id, target, is_enabled, priority, is_case_sensitive)
             VALUES
-                (@name, @pattern, @category_id, @target, @is_enabled, @priority, @is_case_sensitive)
-            RETURNING id, name, pattern, category_id, target, is_enabled, priority, is_case_sensitive;
+                (@name, @pattern, @match_mode, @match_text, @category_id, @target, @is_enabled, @priority, @is_case_sensitive)
+            RETURNING id, name, pattern, category_id, target, is_enabled, priority, is_case_sensitive, match_mode, match_text;
             """;
 
         BindRule(command, rule);
@@ -109,6 +111,8 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
             UPDATE category_rules SET
                 name = @name,
                 pattern = @pattern,
+                match_mode = @match_mode,
+                match_text = @match_text,
                 category_id = @category_id,
                 target = @target,
                 is_enabled = @is_enabled,
@@ -208,23 +212,32 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = "UPDATE media_items SET category_id = @category_id WHERE id = @id;";
+        // 全量替换每个条目的分类关联：先清空旧归属，再写入本轮全部命中分类。
+        // 未命中的条目也要执行清理，确保规则调整后旧的错误归类被撤销。
+        using var clearCommand = connection.CreateCommand();
+        clearCommand.Transaction = transaction;
+        clearCommand.CommandText = "DELETE FROM media_item_categories WHERE media_id = @media_id;";
+        var mediaIdParam = clearCommand.Parameters.Add("@media_id", SqliteType.Integer);
 
-        var idParam = command.Parameters.Add("@id", SqliteType.Integer);
-        var categoryParam = command.Parameters.Add("@category_id", SqliteType.Integer);
+        using var insertCommand = connection.CreateCommand();
+        insertCommand.Transaction = transaction;
+        insertCommand.CommandText =
+            "INSERT OR IGNORE INTO media_item_categories (media_id, category_id) VALUES (@media_id, @category_id);";
+        var insertMediaIdParam = insertCommand.Parameters.Add("@media_id", SqliteType.Integer);
+        var categoryParam = insertCommand.Parameters.Add("@category_id", SqliteType.Integer);
 
         foreach (var match in matches)
         {
-            idParam.Value = match.MediaId;
+            mediaIdParam.Value = match.MediaId;
+            await clearCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-            // 未命中时显式置空，确保规则调整后旧的分类归属会被撤销。
-            categoryParam.Value = match.CategoryId.HasValue
-                ? match.CategoryId.Value
-                : DBNull.Value;
+            insertMediaIdParam.Value = match.MediaId;
 
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var categoryId in match.CategoryIds.Distinct())
+            {
+                categoryParam.Value = categoryId;
+                await insertCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -234,6 +247,8 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
     {
         command.Parameters.AddWithValue("@name", rule.Name);
         command.Parameters.AddWithValue("@pattern", rule.Pattern);
+        command.Parameters.AddWithValue("@match_mode", (int)rule.MatchMode);
+        command.Parameters.AddWithValue("@match_text", rule.MatchText);
         command.Parameters.AddWithValue("@category_id", rule.CategoryId);
         command.Parameters.AddWithValue("@target", (int)rule.Target);
         command.Parameters.AddWithValue("@is_enabled", rule.IsEnabled ? 1 : 0);
@@ -265,6 +280,8 @@ public sealed class SqliteCategoryRuleRepository : ICategoryRuleRepository
         Target = (RuleMatchTarget)reader.GetInt32(4),
         IsEnabled = reader.GetInt32(5) != 0,
         Priority = reader.GetInt32(6),
-        IsCaseSensitive = reader.GetInt32(7) != 0
+        IsCaseSensitive = reader.GetInt32(7) != 0,
+        MatchMode = (RuleMatchMode)reader.GetInt32(8),
+        MatchText = reader.GetString(9)
     };
 }

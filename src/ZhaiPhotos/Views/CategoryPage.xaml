@@ -287,7 +287,7 @@
                             Margin="24,0,24,8"
                             Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                             Style="{StaticResource CaptionTextBlockStyle}"
-                            Text="列表自上而下优先级递减；命中即停止匹配后续规则。"
+                            Text="列表中的规则相互独立、逐条匹配；命中多个规则时条目会归入对应多个分类。"
                             TextWrapping="Wrap"/>
 
                         <ListView
@@ -332,7 +332,6 @@
                                         BorderThickness="0,1,0,0">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="150"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="90"/>
                                             <ColumnDefinition Width="Auto"/>
@@ -348,13 +347,6 @@
                                         <TextBlock
                                             Grid.Column="1"
                                             VerticalAlignment="Center"
-                                            Style="{StaticResource BodyTextBlockStyle}"
-                                            Text="{x:Bind Rule.Name}"
-                                            TextTrimming="CharacterEllipsis"/>
-
-                                        <TextBlock
-                                            Grid.Column="2"
-                                            VerticalAlignment="Center"
                                             FontFamily="Consolas"
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             Style="{StaticResource CaptionTextBlockStyle}"
@@ -362,7 +354,7 @@
                                             TextTrimming="CharacterEllipsis"/>
 
                                         <TextBlock
-                                            Grid.Column="3"
+                                            Grid.Column="2"
                                             VerticalAlignment="Center"
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             Style="{StaticResource CaptionTextBlockStyle}"
@@ -370,7 +362,7 @@
                                             TextTrimming="CharacterEllipsis"/>
 
                                         <Button
-                                            Grid.Column="4"
+                                            Grid.Column="3"
                                             AutomationProperties.Name="编辑规则"
                                             Click="OnEditRuleClick"
                                             Padding="6"
@@ -385,7 +377,7 @@
                                         </Button>
 
                                         <Button
-                                            Grid.Column="5"
+                                            Grid.Column="4"
                                             AutomationProperties.Name="删除规则"
                                             Click="OnDeleteRuleClick"
                                             Padding="6"
@@ -512,15 +504,19 @@
             MaxWidth="480"
             Visibility="Collapsed">
             <StackPanel Spacing="12">
+                <ComboBox
+                    Header="匹配方式"
+                    HorizontalAlignment="Stretch"
+                    SelectedIndex="{x:Bind ViewModel.NewRuleModeIndex, Mode=TwoWay}">
+                    <ComboBoxItem Content="匹配开头"/>
+                    <ComboBoxItem Content="匹配结尾"/>
+                    <ComboBoxItem Content="匹配任意位置"/>
+                    <ComboBoxItem Content="使用正则表达式"/>
+                </ComboBox>
                 <TextBox
-                    Header="规则名称（可选，留空则使用正则）"
-                    PlaceholderText="如 twitter 前缀"
-                    Text="{x:Bind ViewModel.NewRuleName, Mode=TwoWay}"/>
-                <TextBox
-                    Header="正则表达式"
-                    PlaceholderText="如 ^(twitter_|TWI_|X_)"
-                    Text="{x:Bind ViewModel.NewRulePattern, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                    TextChanged="OnFormPatternChanged"/>
+                    Header="{x:Bind ViewModel.NewRuleInputHeader, Mode=OneWay}"
+                    PlaceholderText="{x:Bind ViewModel.NewRuleInputPlaceholder, Mode=OneWay}"
+                    Text="{x:Bind ViewModel.NewRuleMatchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                 <ComboBox
                     Header="匹配目标"
                     HorizontalAlignment="Stretch"

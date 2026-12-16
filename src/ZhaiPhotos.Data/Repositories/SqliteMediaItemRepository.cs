@@ -3,7 +3,9 @@
  * 职责：实现批量 Upsert、分页与随机游标查询、目录前缀对账、按路径与主键删除、
  *      收藏批量更新、计数与元数据回填队列的读写。
  * 复用约定：全部使用参数化查询；时间以 ISO8601 往返格式文本存取；每次操作独立连接并依赖连接池。
- * 关键约束：Upsert 的冲突更新子句必须排除 is_favorite、rating、category_id，否则用户收藏会被扫描覆盖；
+ * 关键约束：Upsert 的冲突更新子句必须排除 is_favorite、rating，否则用户收藏会被扫描覆盖；
+ *          分类归属存于 media_item_categories 关联表，筛选走 EXISTS 避免多分类导致重复条目，
+ *          条目删除须显式清理关联行（不依赖外键级联开关）；
  *          目录前缀查询使用 LIKE + ESCAPE，目录名中的 %、_、\ 必须先转义，否则会误命中并导致对账误删；
  *          IN 子句的参数名由索引序号生成（@p0、@p1…），不含任何外部数据，拼接是安全的。
  */
@@ -49,7 +51,10 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
     private const string SelectColumns = """
         SELECT id, path, file_name, directory, kind, file_size,
                created_utc, modified_utc, indexed_utc, taken_utc,
-               width, height, duration_ms, is_favorite, category_id, rating, random_rank
+               width, height, duration_ms, is_favorite, rating, random_rank,
+               (SELECT GROUP_CONCAT(mc.category_id)
+                  FROM media_item_categories AS mc
+                 WHERE mc.media_id = media_items.id)
         FROM media_items
         """;
 
@@ -205,8 +210,17 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             // 参数名由序号生成，不含外部数据；实际值全部通过参数绑定传入。
             var names = SqliteInClause.Build(chunk.Length);
 
-            // 先按路径反查主键清分组关联：外键级联依赖连接级的 PRAGMA foreign_keys，
+            // 先按路径反查主键清分组关联与分类关联：外键级联依赖连接级的 PRAGMA foreign_keys，
             // 显式删除不依赖该开关，与级联构成双保险。
+            using var categoryLinkCommand = connection.CreateCommand();
+            categoryLinkCommand.Transaction = transaction;
+            categoryLinkCommand.CommandText =
+                $"DELETE FROM media_item_categories WHERE media_id IN "
+                + $"(SELECT id FROM media_items WHERE path IN ({names}));";
+            SqliteInClause.Bind(categoryLinkCommand.Parameters, chunk);
+
+            await categoryLinkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
             using var linkCommand = connection.CreateCommand();
             linkCommand.Transaction = transaction;
             linkCommand.CommandText =
@@ -472,8 +486,16 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             // 参数名由序号生成，不含外部数据；实际值全部通过参数绑定传入。
             var names = SqliteInClause.Build(chunk.Length);
 
-            // 先清分组关联再删条目：外键级联依赖连接级的 PRAGMA foreign_keys，
-            // 显式删除不依赖该开关，与级联构成双保险，避免残留行让分组查询冒出幽灵条目。
+            // 先清分类关联与分组关联再删条目：外键级联依赖连接级的 PRAGMA foreign_keys，
+            // 显式删除不依赖该开关，与级联构成双保险，避免残留行让分类/分组查询冒出幽灵条目。
+            using var categoryLinkCommand = connection.CreateCommand();
+            categoryLinkCommand.Transaction = transaction;
+            categoryLinkCommand.CommandText =
+                $"DELETE FROM media_item_categories WHERE media_id IN ({names});";
+            SqliteInClause.Bind(categoryLinkCommand.Parameters, chunk);
+
+            await categoryLinkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
             using var linkCommand = connection.CreateCommand();
             linkCommand.Transaction = transaction;
             linkCommand.CommandText = $"DELETE FROM favorite_group_items WHERE media_id IN ({names});";
@@ -508,10 +530,29 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         Height = reader.IsDBNull(11) ? null : reader.GetInt32(11),
         DurationMs = reader.IsDBNull(12) ? null : reader.GetInt64(12),
         IsFavorite = reader.GetInt32(13) != 0,
-        CategoryId = reader.IsDBNull(14) ? null : reader.GetInt64(14),
-        Rating = reader.GetInt32(15),
-        RandomRank = reader.IsDBNull(16) ? null : reader.GetInt64(16)
+        Rating = reader.GetInt32(14),
+        RandomRank = reader.IsDBNull(15) ? null : reader.GetInt64(15),
+        CategoryIds = ParseCategoryIds(reader.IsDBNull(16) ? null : reader.GetString(16))
     };
+
+    private static long[] ParseCategoryIds(string? joined)
+    {
+        if (string.IsNullOrEmpty(joined))
+        {
+            return [];
+        }
+
+        var parts = joined.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        var ids = new long[parts.Length];
+
+        for (var index = 0; index < parts.Length; index++)
+        {
+            ids[index] = long.Parse(parts[index], CultureInfo.InvariantCulture);
+        }
+
+        Array.Sort(ids);
+        return ids;
+    }
 
     private static DateTimeOffset ParseUtc(string value) => IsoUtc.Parse(value);
 
@@ -524,8 +565,8 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         using var command = connection.CreateCommand();
-        command.CommandText = $"{SelectColumns.Replace("SELECT id,", "SELECT COUNT(*)", StringComparison.Ordinal)}"
-            + " WHERE deleted_utc IS NULL AND (@kind IS NULL OR kind = @kind);";
+        command.CommandText =
+            "SELECT COUNT(*) FROM media_items WHERE deleted_utc IS NULL AND (@kind IS NULL OR kind = @kind);";
 
         command.Parameters.AddWithValue("@kind", kind.HasValue ? (object)(int)kind.Value : DBNull.Value);
 
@@ -673,7 +714,11 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
 
         if (query.CategoryId.HasValue)
         {
-            conditions.Add("category_id = @category");
+            // 关联表筛选走 EXISTS，避免条目属于多个分类时因 JOIN 在结果中重复出现。
+            conditions.Add("""
+                EXISTS (SELECT 1 FROM media_item_categories AS mic
+                         WHERE mic.media_id = media_items.id AND mic.category_id = @category)
+                """);
             parameters.AddWithValue("@category", query.CategoryId.Value);
         }
 

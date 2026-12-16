@@ -4,7 +4,8 @@
  * 复用约定：版本以 PRAGMA user_version 记录，迁移在单个事务内原子执行，中断后重启可续跑；
  *          时间统一存 ISO8601 往返格式文本，布尔存 0/1 整数，枚举存整数。
  * 关键约束：已发布的迁移脚本禁止修改，结构变更必须新增更高版本，否则既有库无法正确升级；
- *          media_items.is_favorite、rating、category_id 属于用户数据，Upsert 的冲突更新子句必须排除它们。
+ *          media_items.is_favorite、rating 属于用户数据，Upsert 的冲突更新子句必须排除它们；
+ *          媒体分类归属存于 media_item_categories 关联表，条目与分类均可归入多个分类。
  */
 
 namespace ZhaiPhotos.Data.Sqlite;
@@ -18,7 +19,7 @@ public sealed record SchemaMigration(int Version, IReadOnlyList<string> Statemen
 public static class SchemaMigrations
 {
     /// <summary>当前最新版本号。</summary>
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 10;
 
     /// <summary>全部迁移脚本，按版本号升序。</summary>
     public static IReadOnlyList<SchemaMigration> All { get; } =
@@ -30,7 +31,9 @@ public static class SchemaMigrations
         new SchemaMigration(5, SchemaV5.Statements),
         new SchemaMigration(6, SchemaV6.Statements),
         new SchemaMigration(7, SchemaV7.Statements),
-        new SchemaMigration(8, SchemaV8.Statements)
+        new SchemaMigration(8, SchemaV8.Statements),
+        new SchemaMigration(9, SchemaV9.Statements),
+        new SchemaMigration(10, SchemaV10.Statements)
     ];
 }
 
@@ -267,5 +270,53 @@ public static class SchemaV8
         "CREATE INDEX IF NOT EXISTS ix_media_items_name_id     ON media_items(file_name, id);",
         "CREATE INDEX IF NOT EXISTS ix_media_items_kind_deleted ON media_items(kind, deleted_utc);",
         "CREATE INDEX IF NOT EXISTS ix_media_items_directory_path ON media_items(directory, path);"
+    ];
+}
+
+/// <summary>Schema v9：分类规则的匹配方式与原始输入内容。</summary>
+public static class SchemaV9
+{
+    /// <summary>v9 的全部变更语句。</summary>
+    /// <remarks>
+    /// match_mode 存 RuleMatchMode 枚举值，默认 3（使用正则表达式）；
+    /// match_text 存用户原始输入，用于编辑规则时还原下拉选项与输入框内容；
+    /// 存量规则原本保存的就是完整正则，统一回填为 Regex 模式并以原 pattern 作为输入内容。
+    /// </remarks>
+    public static IReadOnlyList<string> Statements { get; } =
+    [
+        "ALTER TABLE category_rules ADD COLUMN match_mode INTEGER NOT NULL DEFAULT 3;",
+        "ALTER TABLE category_rules ADD COLUMN match_text TEXT NOT NULL DEFAULT '';",
+        "UPDATE category_rules SET match_mode = 3, match_text = pattern;"
+    ];
+}
+
+/// <summary>Schema v10：媒体条目可归入多个分类，归属迁移至关联表。</summary>
+public static class SchemaV10
+{
+    /// <summary>v10 的全部变更语句。</summary>
+    /// <remarks>
+    /// 关联表以 (media_id, category_id) 为主键天然去重，两端外键级联清理；
+    /// 分类筛选按 category_id 单列索引走 EXISTS 子查询，不产生重复条目；
+    /// 存量 media_items.category_id 先整体回填进关联表，再删除旧单列与旧索引；
+    /// 删除列前必须先删除该列上的索引，否则 SQLite 拒绝 ALTER TABLE DROP COLUMN。
+    /// </remarks>
+    public static IReadOnlyList<string> Statements { get; } =
+    [
+        """
+        CREATE TABLE IF NOT EXISTS media_item_categories (
+            media_id    INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+            category_id INTEGER NOT NULL REFERENCES categories(id)  ON DELETE CASCADE,
+            PRIMARY KEY (media_id, category_id)
+        );
+        """,
+        """
+        INSERT OR IGNORE INTO media_item_categories (media_id, category_id)
+        SELECT id, category_id
+          FROM media_items
+         WHERE category_id IS NOT NULL;
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_media_item_categories_category ON media_item_categories(category_id);",
+        "DROP INDEX IF EXISTS ix_media_items_category;",
+        "ALTER TABLE media_items DROP COLUMN category_id;"
     ];
 }

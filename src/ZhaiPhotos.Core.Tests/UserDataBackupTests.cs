@@ -11,6 +11,7 @@
 using Microsoft.Data.Sqlite;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Services;
 using ZhaiPhotos.Data.Backup;
 using ZhaiPhotos.Data.Repositories;
 using ZhaiPhotos.Data.Sqlite;
@@ -89,6 +90,8 @@ public sealed class UserDataBackupTests : IDisposable
         var rule = Assert.Single(rules);
         Assert.Equal("风景命名", rule.Name);
         Assert.Equal("^DSC_", rule.Pattern);
+        Assert.Equal(RuleMatchMode.Regex, rule.MatchMode);
+        Assert.Equal("^DSC_", rule.MatchText);
         Assert.Equal(RuleMatchTarget.FileName, rule.Target);
 
         // 分组与成员
@@ -322,6 +325,130 @@ public sealed class UserDataBackupTests : IDisposable
         var rules = await database.Rules.GetAllAsync();
         var rule = Assert.Single(rules);
         Assert.Equal("正常", rule.Name);
+        Assert.Equal("^Screenshot_", rule.Pattern);
+        Assert.Equal(RuleMatchMode.Regex, rule.MatchMode);
+        Assert.Equal("^Screenshot_", rule.MatchText);
+    }
+
+    [Fact]
+    public async Task ExportAsync与ImportAsync_便捷匹配模式往返一致()
+    {
+        using var source = new TestDatabase(this);
+        await SeedMediaAsync(source);
+
+        var category = await source.Categories.AddAsync("微博");
+        await source.Rules.AddAsync(new CategoryRule
+        {
+            Name = "^(weibo-)",
+            Pattern = CategoryRuleHelper.BuildPattern(RuleMatchMode.StartsWith, "weibo-"),
+            MatchMode = RuleMatchMode.StartsWith,
+            MatchText = "weibo-",
+            CategoryId = category.Id,
+            Target = RuleMatchTarget.FileName,
+            Priority = 3
+        });
+
+        var backupPath = CreateBackupPath();
+        await source.Backup.ExportAsync(backupPath, []);
+
+        var json = await File.ReadAllTextAsync(backupPath);
+        Assert.Contains("\"matchMode\": \"startsWith\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"matchText\": \"weibo-\"", json, StringComparison.Ordinal);
+
+        using var target = new TestDatabase(this);
+        await target.Backup.ImportAsync(backupPath, new UserDataImportOptions());
+
+        var rule = Assert.Single(await target.Rules.GetAllAsync());
+        Assert.Equal("^(weibo-)", rule.Name);
+        Assert.Equal("^(weibo-)", rule.Pattern);
+        Assert.Equal(RuleMatchMode.StartsWith, rule.MatchMode);
+        Assert.Equal("weibo-", rule.MatchText);
+    }
+
+    [Fact]
+    public async Task ImportAsync_便捷模式备份_按模式重建正则并拒绝非法内容()
+    {
+        using var database = new TestDatabase(this);
+        await SeedMediaAsync(database);
+
+        var backupPath = CreateBackupPath();
+        await File.WriteAllTextAsync(
+            backupPath,
+            """
+            {
+              "format": "zhaiphotos.userdata",
+              "formatVersion": 1,
+              "categories": [{ "name": "微博", "sortOrder": 1, "isEnabled": true }],
+              "rules": [
+                {
+                  "name": "^(weibo-)",
+                  "pattern": "^(weibo-)",
+                  "category": "微博",
+                  "target": "fileName",
+                  "matchMode": "startsWith",
+                  "matchText": "weibo-"
+                },
+                {
+                  "name": "^x",
+                  "pattern": "^x",
+                  "category": "微博",
+                  "target": "fileName",
+                  "matchMode": "regex",
+                  "matchText": "([a-z"
+                }
+              ]
+            }
+            """);
+
+        var result = await database.Backup.ImportAsync(backupPath, new UserDataImportOptions());
+
+        Assert.Equal(1, result.SkippedRules);
+        Assert.Equal(2, result.Added);
+
+        var rule = Assert.Single(await database.Rules.GetAllAsync());
+        Assert.Equal(RuleMatchMode.StartsWith, rule.MatchMode);
+        Assert.Equal("weibo-", rule.MatchText);
+        Assert.Equal("^(weibo-)", rule.Pattern);
+    }
+
+    [Fact]
+    public async Task ExportAsync与ImportAsync_条目多分类归属往返一致并替换旧归属()
+    {
+        using var source = new TestDatabase(this);
+        await SeedMediaAsync(source);
+
+        var landscape = await source.Categories.AddAsync("风景");
+        var people = await source.Categories.AddAsync("人物");
+        var sourceItem = (await source.MediaItems.QueryAsync(new MediaQuery()))
+            .Single(item => item.FileName == "a.jpg");
+        await source.Rules.ApplyMatchesAsync([
+            new RuleMatchResult(sourceItem.Id, [landscape.Id, people.Id])
+        ]);
+
+        var backupPath = CreateBackupPath();
+        await source.Backup.ExportAsync(backupPath, []);
+
+        using var target = new TestDatabase(this);
+        await SeedMediaAsync(target);
+
+        // 目标库预先挂一个不属于备份的分类，导入后应被备份中的多分类整体替换。
+        var legacy = await target.Categories.AddAsync("旧分类");
+        var targetItem = (await target.MediaItems.QueryAsync(new MediaQuery()))
+            .Single(item => item.FileName == "a.jpg");
+        await target.Rules.ApplyMatchesAsync([new RuleMatchResult(targetItem.Id, [legacy.Id])]);
+
+        await target.Backup.ImportAsync(backupPath, new UserDataImportOptions());
+
+        var categories = await target.Categories.GetAllAsync();
+        var expected = new[] { landscape.Name, people.Name }
+            .Select(name => categories.Single(category => category.Name == name).Id)
+            .Order()
+            .ToList();
+
+        var imported = await target.MediaItems.GetByIdAsync(targetItem.Id);
+        Assert.NotNull(imported);
+        Assert.Equal(expected, imported.CategoryIds);
+        Assert.DoesNotContain(legacy.Id, imported.CategoryIds);
     }
 
     /// <summary>创建本次测试专用的备份文件路径，并登记以便 Dispose 清理。</summary>
@@ -357,6 +484,8 @@ public sealed class UserDataBackupTests : IDisposable
         {
             Name = "风景命名",
             Pattern = "^DSC_",
+            MatchMode = RuleMatchMode.Regex,
+            MatchText = "^DSC_",
             CategoryId = category.Id,
             Target = RuleMatchTarget.FileName,
             Priority = 5

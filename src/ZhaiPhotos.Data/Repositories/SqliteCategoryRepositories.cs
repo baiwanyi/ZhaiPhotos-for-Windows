@@ -3,7 +3,7 @@
  * 职责：实现分类实体的增删改查与启停切换；分类规则仓储见同目录 SqliteCategoryRuleRepository.cs。
  * 复用约定：全部使用参数化查询；每次操作独立连接并依赖连接池；新增走原子 ON CONFLICT 消除并发 UNIQUE 竞态。
  * 关键约束：名称写入前必须 Trim 并利用 UNIQUE 约束做幂等，避免两次并发添加产生重复分类；
- *          分类删除依赖 category_rules 的外键级联，无需在本仓储手工清理规则。
+ *          分类删除显式清理条目分类关联（不依赖外键级联开关），其下规则由外键级联删除。
  */
 
 using Microsoft.Data.Sqlite;
@@ -124,11 +124,26 @@ public sealed class SqliteCategoryRepository : ICategoryRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
+        using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        using (var linkCommand = connection.CreateCommand())
+        {
+            linkCommand.Transaction = transaction;
+            linkCommand.CommandText = "DELETE FROM media_item_categories WHERE category_id = @id;";
+            linkCommand.Parameters.AddWithValue("@id", id);
+
+            await linkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "DELETE FROM categories WHERE id = @id;";
         command.Parameters.AddWithValue("@id", id);
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<Category?> FindByNameAsync(

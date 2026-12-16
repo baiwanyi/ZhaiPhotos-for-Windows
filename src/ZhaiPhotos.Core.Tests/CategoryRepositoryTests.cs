@@ -164,10 +164,41 @@ public sealed class CategoryRepositoryTests : IDisposable
         await _mediaItems.UpsertBatchAsync([CreateItem("D:\\Lib\\IMG_1.jpg")]);
 
         var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
-        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, category.Id, 1)]);
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [category.Id])]);
 
         var updated = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
-        Assert.Equal(category.Id, updated.CategoryId);
+        Assert.Equal([category.Id], updated.CategoryIds);
+    }
+
+    [Fact]
+    public async Task ApplyMatchesAsync_支持多分类并整体替换()
+    {
+        var a = await _categories.AddAsync("分类 A");
+        var b = await _categories.AddAsync("分类 B");
+        var c = await _categories.AddAsync("分类 C");
+        await _mediaItems.UpsertBatchAsync([CreateItem("D:\\Lib\\IMG_1.jpg")]);
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [a.Id, b.Id, a.Id])]);
+
+        var updated = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.Equal([a.Id, b.Id], updated.CategoryIds);
+
+        // 多分类条目在每个所属分类下都应命中，且不能因双分类而在列表/计数中重复出现。
+        var filteredA = await _mediaItems.QueryAsync(new MediaQuery { CategoryId = a.Id });
+        var filteredB = await _mediaItems.QueryAsync(new MediaQuery { CategoryId = b.Id });
+        Assert.Single(filteredA);
+        Assert.Equal([a.Id, b.Id], filteredA[0].CategoryIds);
+        Assert.Single(filteredB);
+        Assert.Equal(1, await _mediaItems.CountByQueryAsync(new MediaQuery { CategoryId = a.Id }));
+
+        // 重新匹配会整体替换旧归属，不残留已不命中的分类。
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [c.Id])]);
+
+        updated = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.Equal([c.Id], updated.CategoryIds);
+        Assert.Empty(await _mediaItems.QueryAsync(new MediaQuery { CategoryId = a.Id }));
     }
 
     [Fact]
@@ -178,13 +209,29 @@ public sealed class CategoryRepositoryTests : IDisposable
 
         var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
 
-        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, category.Id, 1)]);
-        Assert.NotNull((await _mediaItems.QueryAsync(new MediaQuery())).Single().CategoryId);
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [category.Id])]);
+        Assert.NotEmpty((await _mediaItems.QueryAsync(new MediaQuery())).Single().CategoryIds);
 
         // 规则调整后该条目不再命中，旧归类必须被撤销。
-        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, null, null)]);
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [])]);
 
-        Assert.Null((await _mediaItems.QueryAsync(new MediaQuery())).Single().CategoryId);
+        Assert.Empty((await _mediaItems.QueryAsync(new MediaQuery())).Single().CategoryIds);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_删除分类_从条目分类归属中移除()
+    {
+        var keep = await _categories.AddAsync("保留");
+        var removed = await _categories.AddAsync("删除");
+        await _mediaItems.UpsertBatchAsync([CreateItem("D:\\Lib\\IMG_1.jpg")]);
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        await _rules.ApplyMatchesAsync([new RuleMatchResult(item.Id, [keep.Id, removed.Id])]);
+
+        await _categories.DeleteAsync(removed.Id);
+
+        var updated = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.Equal([keep.Id], updated.CategoryIds);
     }
 
     [Fact]
@@ -206,8 +253,8 @@ public sealed class CategoryRepositoryTests : IDisposable
         var shot = items.Single(i => i.FileName == "shot.png");
 
         await _rules.ApplyMatchesAsync([
-            new RuleMatchResult(image.Id, phones.Id, 1),
-            new RuleMatchResult(shot.Id, screenshots.Id, 2)
+            new RuleMatchResult(image.Id, [phones.Id]),
+            new RuleMatchResult(shot.Id, [screenshots.Id])
         ]);
 
         var filtered = await _mediaItems.QueryAsync(new MediaQuery { CategoryId = phones.Id });
@@ -226,12 +273,54 @@ public sealed class CategoryRepositoryTests : IDisposable
             .ToList());
 
         var items = await _mediaItems.QueryAsync(new MediaQuery { Take = 900 });
-        var matches = items.Select(i => new RuleMatchResult(i.Id, category.Id, 1)).ToList();
+        var matches = items.Select(i => new RuleMatchResult(i.Id, [category.Id])).ToList();
 
         await _rules.ApplyMatchesAsync(matches);
 
         var filtered = await _mediaItems.QueryAsync(new MediaQuery { CategoryId = category.Id, Take = 900 });
         Assert.Equal(900, filtered.Count);
+    }
+
+    [Fact]
+    public async Task AddAsync_匹配方式与原始内容_完整往返()
+    {
+        var category = await _categories.AddAsync("微博");
+
+        var added = await _rules.AddAsync(new CategoryRule
+        {
+            Name = "^(weibo-)",
+            Pattern = "^(weibo-)",
+            MatchMode = RuleMatchMode.StartsWith,
+            MatchText = "weibo-",
+            CategoryId = category.Id,
+            Target = RuleMatchTarget.FileName,
+            IsEnabled = true
+        });
+
+        Assert.Equal(RuleMatchMode.StartsWith, added.MatchMode);
+        Assert.Equal("weibo-", added.MatchText);
+
+        var all = await _rules.GetAllAsync();
+        Assert.Single(all);
+        Assert.Equal(RuleMatchMode.StartsWith, all[0].MatchMode);
+        Assert.Equal("weibo-", all[0].MatchText);
+
+        var enabled = await _rules.GetEnabledAsync();
+        Assert.Single(enabled);
+        Assert.Equal(RuleMatchMode.StartsWith, enabled[0].MatchMode);
+        Assert.Equal("weibo-", enabled[0].MatchText);
+
+        await _rules.UpdateAsync(added with
+        {
+            Pattern = @"(\.jpg)$",
+            MatchMode = RuleMatchMode.EndsWith,
+            MatchText = ".jpg"
+        });
+
+        var updated = (await _rules.GetAllAsync())[0];
+        Assert.Equal(RuleMatchMode.EndsWith, updated.MatchMode);
+        Assert.Equal(".jpg", updated.MatchText);
+        Assert.Equal(@"(\.jpg)$", CategoryRuleHelper.BuildPattern(updated.MatchMode, updated.MatchText));
     }
 
     private static CategoryRule CreateRule(string name, string pattern, long categoryId) => new()

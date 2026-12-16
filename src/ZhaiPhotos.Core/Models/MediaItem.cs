@@ -4,7 +4,8 @@
  * 复用约定：全部时间字段均为 UTC，落库时统一序列化为 ISO8601 往返格式（"O"）；
  *          Kind 由 MediaFileClassifier 依据扩展名判定，宽高、时长与拍摄时间在 M3/M4 由元数据读取器回填。
  * 关键约束：Path 是业务唯一键（对应数据库 UNIQUE 约束），Upsert 以其为冲突目标；
- *          IsFavorite、Rating、CategoryId 属于用户数据，扫描写入时禁止覆盖。
+ *          IsFavorite、Rating、CategoryIds 属于用户数据，扫描写入时禁止覆盖；
+ *          一条媒体可同时归入多个分类，归属关系由媒体-分类关联表承载。
  */
 
 namespace ZhaiPhotos.Core.Models;
@@ -54,8 +55,8 @@ public sealed record MediaItem
     /// <summary>是否已收藏；属于用户数据，扫描时不得覆盖。</summary>
     public bool IsFavorite { get; init; }
 
-    /// <summary>所属分类主键；由正则分类规则写入，扫描时不得覆盖。</summary>
-    public long? CategoryId { get; init; }
+    /// <summary>所属分类主键集合；由分类规则或备份写入，扫描时不得覆盖。</summary>
+    public IReadOnlyList<long> CategoryIds { get; init; } = [];
 
     /// <summary>用户评分（0–5）；属于用户数据，扫描时不得覆盖。</summary>
     public int Rating { get; init; }

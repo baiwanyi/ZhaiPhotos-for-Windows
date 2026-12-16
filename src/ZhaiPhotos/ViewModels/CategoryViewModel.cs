@@ -2,10 +2,13 @@
  * 分类规则管理视图模型。
  * 职责：管理分类与规则的增删改查、启停，以及批量重新匹配；
  *      新建与编辑共用一套表单草稿，按编辑目标主键分流保存。
+ *      规则以匹配方式 + 原始输入编辑，保存时自动生成最终正则与内部名称。
  *      优先级调整已实现（ReorderRulesAsync），但当前无界面入口，属未接线能力。
  * 复用约定：批量匹配走 CategoryRuleEngine，结果经仓储批量写回；
+ *          便捷匹配模式经由 CategoryRuleHelper.BuildPattern / ValidateMatch 生成与校验正则；
+ *          规则全部独立匹配，命中多条规则时条目归入对应多个分类；
  *          所有集合修改一律切回 UI 线程执行（仓储内部使用 ConfigureAwait(false)）。
- * 关键约束：新增或修改规则前必须先校验正则——语法非法或存在性能风险的规则不得入库；
+ * 关键约束：新增或修改规则前必须先校验匹配内容——输入空白、语法非法或存在性能风险的规则不得入库；
  *          分类名称入库前必须校验重名（名称唯一约束，编辑时排除自身）；
  *          禁用分类仅使其下规则退出匹配（仓储层 join 过滤），不改动已有归属；
  *          批量重匹配分批处理（分页读取 + 线程池匹配 + 批间让出），大库连续推进时界面仍可响应；
@@ -73,10 +76,10 @@ public sealed partial class CategoryViewModel : ObservableObject
 
     // 新建/编辑规则的表单草稿；对话框打开时注入初值，确认时按 EditingRuleId 分流保存。
     [ObservableProperty]
-    private string _newRuleName = string.Empty;
+    private int _newRuleModeIndex = (int)RuleMatchMode.StartsWith;
 
     [ObservableProperty]
-    private string _newRulePattern = string.Empty;
+    private string _newRuleMatchText = string.Empty;
 
     [ObservableProperty]
     private long _newRuleCategoryId;
@@ -116,9 +119,25 @@ public sealed partial class CategoryViewModel : ObservableObject
     /// <summary>是否已有可归类的分类。</summary>
     public bool HasCategories => Categories.Count > 0;
 
-    /// <summary>规则表单的正则是否合法且已选分类。</summary>
+    /// <summary>规则表单当前选择的匹配方式。</summary>
+    public RuleMatchMode NewRuleMode => (RuleMatchMode)NewRuleModeIndex;
+
+    /// <summary>匹配内容输入框的标题，随匹配方式切换。</summary>
+    public string NewRuleInputHeader =>
+        NewRuleMode == RuleMatchMode.Regex ? "正则表达式" : "匹配内容";
+
+    /// <summary>匹配内容输入框的占位示例，随匹配方式切换。</summary>
+    public string NewRuleInputPlaceholder => NewRuleMode switch
+    {
+        RuleMatchMode.StartsWith => "如 weibo-",
+        RuleMatchMode.EndsWith => "如 .jpg",
+        RuleMatchMode.Contains => "如 风景",
+        _ => "如 ^(twitter_|TWI_|X_)"
+    };
+
+    /// <summary>规则表单的匹配内容是否合法且已选分类。</summary>
     public bool IsNewRuleValid =>
-        CategoryRuleHelper.ValidatePattern(NewRulePattern).IsValid && NewRuleCategoryId > 0;
+        CategoryRuleHelper.ValidateMatch(NewRuleMode, NewRuleMatchText).IsValid && NewRuleCategoryId > 0;
 
     /// <summary>规则表单的校验提示。</summary>
     public string NewRuleValidationText
@@ -130,14 +149,15 @@ public sealed partial class CategoryViewModel : ObservableObject
                 return "请先选择目标分类。";
             }
 
-            var result = CategoryRuleHelper.ValidatePattern(NewRulePattern);
-            return result.IsValid ? "正则可用。" : result.ErrorMessage;
+            var result = CategoryRuleHelper.ValidateMatch(NewRuleMode, NewRuleMatchText);
+            return result.IsValid ? "规则可用。" : result.ErrorMessage;
         }
     }
 
-    /// <summary>规则表单校验提示是否为错误（未选分类或正则非法），供界面标红。</summary>
+    /// <summary>规则表单校验提示是否为错误（未选分类或匹配内容无效），供界面标红。</summary>
     public bool IsNewRuleValidationError =>
-        NewRuleCategoryId <= 0 || !CategoryRuleHelper.ValidatePattern(NewRulePattern).IsValid;
+        NewRuleCategoryId <= 0
+        || !CategoryRuleHelper.ValidateMatch(NewRuleMode, NewRuleMatchText).IsValid;
 
     /// <summary>分类名称是否可用：非空且不与其它分类重名（编辑时排除自身）。</summary>
     public bool IsNewCategoryNameValid =>
@@ -157,6 +177,18 @@ public sealed partial class CategoryViewModel : ObservableObject
             return IsNewCategoryNameValid ? "名称可用。" : "名称已存在。";
         }
     }
+
+    /// <summary>匹配方式切换时刷新输入标题与校验提示。</summary>
+    partial void OnNewRuleModeIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(NewRuleMode));
+        OnPropertyChanged(nameof(NewRuleInputHeader));
+        OnPropertyChanged(nameof(NewRuleInputPlaceholder));
+        NotifyValidationChanged();
+    }
+
+    /// <summary>匹配内容输入变化时即时刷新校验提示。</summary>
+    partial void OnNewRuleMatchTextChanged(string value) => NotifyValidationChanged();
 
     /// <summary>通知界面校验文本需要刷新（规则与分类两侧）。</summary>
     public void NotifyValidationChanged()
@@ -278,8 +310,8 @@ public sealed partial class CategoryViewModel : ObservableObject
     {
         EditingRuleId = null;
         _editingRule = null;
-        NewRuleName = string.Empty;
-        NewRulePattern = string.Empty;
+        NewRuleModeIndex = (int)RuleMatchMode.StartsWith;
+        NewRuleMatchText = string.Empty;
         NewRuleCategoryId = Categories.Count > 0 ? Categories[0].Id : 0;
         NewRuleTarget = RuleMatchTarget.FileName;
         NewRuleCaseSensitive = false;
@@ -294,8 +326,8 @@ public sealed partial class CategoryViewModel : ObservableObject
 
         EditingRuleId = rule.Id;
         _editingRule = rule;
-        NewRuleName = rule.Name;
-        NewRulePattern = rule.Pattern;
+        NewRuleModeIndex = (int)rule.MatchMode;
+        NewRuleMatchText = rule.MatchText;
         NewRuleCategoryId = rule.CategoryId;
         NewRuleTarget = rule.Target;
         NewRuleCaseSensitive = rule.IsCaseSensitive;
@@ -303,24 +335,29 @@ public sealed partial class CategoryViewModel : ObservableObject
         NotifyValidationChanged();
     }
 
-    /// <summary>保存规则表单：无编辑目标时新增，否则按原启停与优先级更新。</summary>
+    /// <summary>保存规则表单：按匹配方式生成最终正则，名称自动与最终正则一致。</summary>
     [RelayCommand(CanExecute = nameof(IsNewRuleValid))]
     public async Task SaveRuleAsync()
     {
         if (!IsNewRuleValid)
         {
-            StatusText = "正则不可用，请先修正。";
+            StatusText = "规则不可用，请先修正。";
             return;
         }
 
-        var name = string.IsNullOrWhiteSpace(NewRuleName) ? NewRulePattern : NewRuleName.Trim();
+        var matchMode = NewRuleMode;
+        var matchText = NewRuleMatchText.Trim();
+        var pattern = CategoryRuleHelper.BuildPattern(matchMode, matchText);
+        var name = pattern;
 
         if (EditingRuleId is long id && _editingRule is not null)
         {
             await _rules.UpdateAsync(_editingRule with
             {
                 Name = name,
-                Pattern = NewRulePattern.Trim(),
+                Pattern = pattern,
+                MatchMode = matchMode,
+                MatchText = matchText,
                 CategoryId = NewRuleCategoryId,
                 Target = NewRuleTarget,
                 IsCaseSensitive = NewRuleCaseSensitive
@@ -332,7 +369,9 @@ public sealed partial class CategoryViewModel : ObservableObject
             await _rules.AddAsync(new CategoryRule
             {
                 Name = name,
-                Pattern = NewRulePattern.Trim(),
+                Pattern = pattern,
+                MatchMode = matchMode,
+                MatchText = matchText,
                 CategoryId = NewRuleCategoryId,
                 Target = NewRuleTarget,
                 IsCaseSensitive = NewRuleCaseSensitive,

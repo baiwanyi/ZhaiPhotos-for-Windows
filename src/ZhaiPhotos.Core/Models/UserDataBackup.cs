@@ -66,11 +66,17 @@ public sealed record BackupCategory
 /// <summary>分类规则；所属分类以名称引用同一文档内的分类。</summary>
 public sealed record BackupRule
 {
-    /// <summary>规则名称。</summary>
+    /// <summary>规则名称；由保存逻辑自动取最终正则，作为备份业务键使用。</summary>
     public string Name { get; init; } = string.Empty;
 
-    /// <summary>正则表达式；导入前必须经 CategoryRuleHelper.ValidatePattern 校验。</summary>
+    /// <summary>最终正则表达式；导入前必须按匹配方式重建并经 CategoryRuleHelper.ValidateMatch 校验。</summary>
     public string Pattern { get; init; } = string.Empty;
+
+    /// <summary>匹配方式；旧备份缺省时按 Regex（使用正则表达式）处理。</summary>
+    public RuleMatchMode MatchMode { get; init; } = RuleMatchMode.Regex;
+
+    /// <summary>用户输入的原始匹配内容；旧备份缺省且为正则模式时取 Pattern。</summary>
+    public string MatchText { get; init; } = string.Empty;
 
     /// <summary>命中后归入的分类名称。</summary>
     public string Category { get; init; } = string.Empty;
@@ -88,7 +94,7 @@ public sealed record BackupRule
     public bool IsCaseSensitive { get; init; }
 }
 
-/// <summary>条目的分类归属；导入时可选择是否应用（规则重匹配会覆盖它）。</summary>
+/// <summary>条目的分类归属；一条媒体可对应多条记录（多个分类），导入时可选择是否应用（规则重匹配会覆盖它）。</summary>
 public sealed record BackupItemCategory
 {
     /// <summary>文件完整路径。</summary>

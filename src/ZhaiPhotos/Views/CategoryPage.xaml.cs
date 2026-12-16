@@ -4,7 +4,7 @@
  *      维护「分类管理 / 规则管理」两个区块的互斥展开（手风琴）。
  * 复用约定：视图模型由依赖注入提供；表单面板常驻页面（折叠），弹出时移交对话框，
  *          元素同属页面 namescope，x:Bind 在对话框内保持有效。
- * 关键约束：正则与分类名称必须在用户输入时就地反馈校验结果，不得等保存才报错；
+ * 关键约束：匹配内容与分类名称必须在用户输入时就地反馈校验结果，不得等保存才报错；
  *          ToggleSwitch 程序化赋 IsOn 会触发 Toggled，一律以「状态一致即回声」忽略，
  *          避免列表加载时批量误写；对话框保存按钮随校验状态动态启停。
  */
@@ -372,7 +372,7 @@ public sealed partial class CategoryPage : Page, INotifyPropertyChanged
         var dialog = new ContentDialog
         {
             Title = "删除规则",
-            Content = $"确定删除规则「{rule.Name}」？\n\n删除后需要重新匹配才会更新已归类的文件。",
+            Content = $"确定删除规则「{rule.Pattern}」？\n\n删除后需要重新匹配才会更新已归类的文件。",
             PrimaryButtonText = "删除",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
@@ -399,10 +399,6 @@ public sealed partial class CategoryPage : Page, INotifyPropertyChanged
     }
 
     // —— 表单联动 ——
-
-    /// <summary>正则输入变化时即时校验，让用户立刻看到提示。</summary>
-    private void OnFormPatternChanged(object sender, TextChangedEventArgs e) =>
-        ViewModel.NotifyValidationChanged();
 
     /// <summary>分类名称输入变化时即时校验（重名拦截）。</summary>
     private void OnFormCategoryNameChanged(object sender, TextChangedEventArgs e) =>
