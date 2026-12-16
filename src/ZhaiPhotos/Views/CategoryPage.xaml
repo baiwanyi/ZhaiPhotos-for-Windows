@@ -508,9 +508,9 @@
                     Header="匹配方式"
                     HorizontalAlignment="Stretch"
                     SelectedIndex="{x:Bind ViewModel.NewRuleModeIndex, Mode=TwoWay}">
+                    <ComboBoxItem Content="匹配任意位置"/>
                     <ComboBoxItem Content="匹配开头"/>
                     <ComboBoxItem Content="匹配结尾"/>
-                    <ComboBoxItem Content="匹配任意位置"/>
                     <ComboBoxItem Content="使用正则表达式"/>
                 </ComboBox>
                 <TextBox
@@ -532,7 +532,7 @@
                 <ComboBox
                     Header="归入分类"
                     HorizontalAlignment="Stretch"
-                    ItemsSource="{x:Bind ViewModel.Categories, Mode=OneWay}"
+                    ItemsSource="{x:Bind ViewModel.CategoriesDescending, Mode=OneWay}"
                     SelectedValue="{x:Bind ViewModel.NewRuleCategoryId, Mode=OneWay}"
                     SelectedValuePath="Id"
                     SelectionChanged="OnFormCategoryChanged">

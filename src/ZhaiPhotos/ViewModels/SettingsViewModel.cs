@@ -642,6 +642,37 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>重建单个扫描源目录的索引：只扫描该目录，不触发其它扫描源。</summary>
+    /// <param name="row">目标扫描源。</param>
+    [RelayCommand(CanExecute = nameof(CanStartIndexing))]
+    public async Task ReindexFolderAsync(LibraryFolderRow? row)
+    {
+        if (row is null || IsIndexing)
+        {
+            return;
+        }
+
+        IsIndexing = true;
+        NotifyIndexingStateChanged();
+
+        try
+        {
+            await ScanFolderAsync(row);
+            StatusText = $"已重建索引：{row.DisplayName}";
+            StartMetadataBackfillAsync();
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException
+                                      or UnauthorizedAccessException)
+        {
+            StatusText = "索引中断，请检查目录权限后重试";
+        }
+        finally
+        {
+            IsIndexing = false;
+            NotifyIndexingStateChanged();
+        }
+    }
+
     /// <summary>在指定扫描源下创建子文件夹；空文件夹不产生索引条目，无需触发扫描。</summary>
     /// <param name="args">目标扫描源与新子文件夹名称。</param>
     [RelayCommand]
@@ -783,7 +814,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         StatusText = $"已删除文件夹（移入回收站），并清理 {staleCount} 条索引。";
     }
 
-    /// <summary>对单个扫描源执行索引扫描并回写扫描时间；供「立即索引」与自动索引共用。</summary>
+    /// <summary>对单个扫描源执行索引扫描并回写扫描时间；供「立即索引」、自动索引与单目录重建共用。</summary>
     /// <param name="row">目标扫描源。</param>
     private async Task ScanFolderAsync(LibraryFolderRow row)
     {
@@ -943,6 +974,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     private void NotifyIndexingStateChanged()
     {
         StartIndexingCommand.NotifyCanExecuteChanged();
+        ReindexFolderCommand.NotifyCanExecuteChanged();
     }
 
     /// <summary>移除扫描源并清理其下的索引条目；返回清理的索引条目数。</summary>

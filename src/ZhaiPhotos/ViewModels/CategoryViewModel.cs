@@ -32,6 +32,15 @@ public sealed record RuleDisplay(CategoryRule Rule, string CategoryName);
 /// <summary>分类规则管理视图模型。</summary>
 public sealed partial class CategoryViewModel : ObservableObject
 {
+    /// <summary>规则表单匹配方式下拉的顺序：首项为匹配任意位置。</summary>
+    private static readonly RuleMatchMode[] MatchModeOptions =
+    [
+        RuleMatchMode.Contains,
+        RuleMatchMode.StartsWith,
+        RuleMatchMode.EndsWith,
+        RuleMatchMode.Regex
+    ];
+
     /// <summary>单批匹配条数：一次 1000 条的规则匹配足以占死 UI 线程数百毫秒，降到 200 配合批间让出。</summary>
     private const int MatchPageSize = 200;
 
@@ -75,8 +84,9 @@ public sealed partial class CategoryViewModel : ObservableObject
     private bool _isMatchProgressIndeterminate;
 
     // 新建/编辑规则的表单草稿；对话框打开时注入初值，确认时按 EditingRuleId 分流保存。
+    // 匹配方式下标按 MatchModeOptions 顺序映射，首项默认为「匹配任意位置」。
     [ObservableProperty]
-    private int _newRuleModeIndex = (int)RuleMatchMode.StartsWith;
+    private int _newRuleModeIndex;
 
     [ObservableProperty]
     private string _newRuleMatchText = string.Empty;
@@ -119,8 +129,11 @@ public sealed partial class CategoryViewModel : ObservableObject
     /// <summary>是否已有可归类的分类。</summary>
     public bool HasCategories => Categories.Count > 0;
 
+    /// <summary>规则表单「归入分类」下拉选项：按分类列表倒序展示。</summary>
+    public IReadOnlyList<Category> CategoriesDescending => Categories.Reverse().ToList();
+
     /// <summary>规则表单当前选择的匹配方式。</summary>
-    public RuleMatchMode NewRuleMode => (RuleMatchMode)NewRuleModeIndex;
+    public RuleMatchMode NewRuleMode => MatchModeOptions[NewRuleModeIndex];
 
     /// <summary>匹配内容输入框的标题，随匹配方式切换。</summary>
     public string NewRuleInputHeader =>
@@ -228,6 +241,7 @@ public sealed partial class CategoryViewModel : ObservableObject
             }
 
             OnPropertyChanged(nameof(HasCategories));
+            OnPropertyChanged(nameof(CategoriesDescending));
             CategoryCountText = $"共 {Categories.Count} 个分类";
             RuleCountText = $"共 {Rules.Count} 条规则";
         });
@@ -310,9 +324,10 @@ public sealed partial class CategoryViewModel : ObservableObject
     {
         EditingRuleId = null;
         _editingRule = null;
-        NewRuleModeIndex = (int)RuleMatchMode.StartsWith;
+        NewRuleModeIndex = 0;
         NewRuleMatchText = string.Empty;
-        NewRuleCategoryId = Categories.Count > 0 ? Categories[0].Id : 0;
+        // 分类下拉倒序展示，默认选中最新创建（排序靠后）的分类。
+        NewRuleCategoryId = Categories.Count > 0 ? Categories[^1].Id : 0;
         NewRuleTarget = RuleMatchTarget.FileName;
         NewRuleCaseSensitive = false;
         OnPropertyChanged(nameof(NewRuleCategoryId));
@@ -326,7 +341,7 @@ public sealed partial class CategoryViewModel : ObservableObject
 
         EditingRuleId = rule.Id;
         _editingRule = rule;
-        NewRuleModeIndex = (int)rule.MatchMode;
+        NewRuleModeIndex = Array.IndexOf(MatchModeOptions, rule.MatchMode);
         NewRuleMatchText = rule.MatchText;
         NewRuleCategoryId = rule.CategoryId;
         NewRuleTarget = rule.Target;

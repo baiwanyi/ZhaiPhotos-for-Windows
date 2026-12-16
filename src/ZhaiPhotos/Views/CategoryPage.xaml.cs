@@ -293,8 +293,8 @@ public sealed partial class CategoryPage : Page, INotifyPropertyChanged
         {
             Title = ViewModel.EditingRuleId is null ? "新建规则" : "编辑规则",
             // 表单含可超长的正则错误提示，ContentDialog 默认按内容测量宽度，会被撑到整窗宽；
-            // 显式上限让内部 TextBlock 的 Wrap 有有限可用宽度。
-            MaxWidth = 520,
+            // 须通过模板资源 ContentDialogMaxWidth 限制内部 BackgroundElement 的宽度，
+            // 直接设 ContentDialog.MaxWidth 会连外层定位容器一起限宽，导致弹窗贴左上不居中。
             Content = RuleFormPanel,
             PrimaryButtonText = "保存",
             CloseButtonText = "取消",
@@ -303,6 +303,7 @@ public sealed partial class CategoryPage : Page, INotifyPropertyChanged
             RequestedTheme = ActualTheme,
             XamlRoot = XamlRoot
         };
+        dialog.Resources["ContentDialogMaxWidth"] = 520d;
 
         void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs args) =>
             dialog.IsPrimaryButtonEnabled = ViewModel.IsNewRuleValid;
