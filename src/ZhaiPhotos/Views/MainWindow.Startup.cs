@@ -80,15 +80,17 @@ public sealed partial class MainWindow
     /// </remarks>
     public void NotifyFileActivationPending() => _hasPendingFileActivation = true;
 
-    /// <summary>外壳装配完成时调用：无待处理文件激活才淡出遮罩。</summary>
+    /// <summary>外壳装配完成时调用：无待处理文件激活、根布局已加载且首屏收场后才淡出遮罩。</summary>
     private void DismissStartupOverlayWhenIdle()
     {
-        if (_hasPendingFileActivation)
+        if (_hasPendingFileActivation || !_isRootGridLoaded || !_isInitialGallerySettled)
         {
             return;
         }
 
-        DismissStartupOverlay();
+        // 启动链优化后首屏可能早于窗口首次呈现完成：延后一个调度拍再开始淡出，
+        // 避免遮罩动画在窗口可见前跑完，表现为跳过启动图标。幂等由 DismissStartupOverlay 保证。
+        _ = DispatcherQueue.TryEnqueue(DismissStartupOverlay);
     }
 
     /// <summary>淡出启动遮罩；幂等，重复调用无副作用。</summary>

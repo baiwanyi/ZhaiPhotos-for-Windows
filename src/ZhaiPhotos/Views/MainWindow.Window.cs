@@ -49,6 +49,7 @@ public sealed partial class MainWindow
         SyncThumbnailScale();
         UpdateLogoImage();
         TryStartPostStartupMaintenance();
+        DismissStartupOverlayWhenIdle();
         StartupTrace.Mark("RootGrid.loaded.end");
     }
 
