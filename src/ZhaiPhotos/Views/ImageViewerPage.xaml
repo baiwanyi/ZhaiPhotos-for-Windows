@@ -19,6 +19,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:views="using:ZhaiPhotos.Views"
     mc:Ignorable="d">
 
     <!--
@@ -46,11 +47,13 @@
             RenderTransformOrigin 使旋转与缩放绕视口中心；TransformGroup 中平移声明在最前，
             经 origin 包装后平移保持屏幕空间语义，zoom-to-cursor 与拖动的坐标公式依赖该顺序。
         -->
-        <Grid
+        <views:CursorHostGrid
             x:Name="ImageHost"
             Background="Transparent"
             DoubleTapped="OnImageHostDoubleTapped"
             PointerCaptureLost="OnImageHostPointerCaptureLost"
+            PointerEntered="OnImageHostPointerEntered"
+            PointerExited="OnImageHostPointerExited"
             PointerMoved="OnImageHostPointerMoved"
             PointerPressed="OnImageHostPointerPressed"
             PointerReleased="OnImageHostPointerReleased"
@@ -99,7 +102,7 @@
                     </Image.RenderTransform>
                 </Image>
             </Grid>
-        </Grid>
+        </views:CursorHostGrid>
 
         <!--  无法加载时的提示；显隐由代码后置控制，加载期间静默（避免打开时闪现）  -->
         <StackPanel

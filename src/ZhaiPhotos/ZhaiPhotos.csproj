@@ -104,6 +104,10 @@
     <Content Include="Assets\*.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- 图片查看器缩放/拖拽用的自定义光标：随构建复制，运行期按磁盘路径 LoadCursorFromFile 加载。 -->
+    <Content Include="Assets\*.cur">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <!--
       app-icon.png 是图标设计源图（生成徽标与 ico 的输入），运行期不读取；
       它是 png，会被上面的通配带上，故显式排除——与 psd 同一动机。

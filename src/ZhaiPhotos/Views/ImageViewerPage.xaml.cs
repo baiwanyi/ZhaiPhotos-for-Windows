@@ -16,6 +16,7 @@
  *          缩放统一以视口中心为锚点，公式须计入 RenderTransformOrigin(0.5,0.5) 的视口中心项；
  *          缩放动画按对数弹簧积分，连滚改目标时保留速度，平移每帧按锚点重算并严格钳制边界；
  *          工具栏淡出计时在指针悬停于工具栏上时必须暂停，否则无法点击栏内按钮；
+ *          手型光标必须挂在图像宿主的 ProtectedCursor 上，窗口消息方案只作用于非客户区。
  */
 
 using System;
@@ -148,6 +149,9 @@ public sealed partial class ImageViewerPage : Page
     {
         StopZoomAnimation();
         _toolbarHideTimer.Stop();
+        _isPointerOverImage = false;
+        _isDragging = false;
+        UpdateCursor();
     }
 
     private void OnRotateRightClick(object sender, RoutedEventArgs e) => ViewModel.RotateRight();
@@ -238,6 +242,7 @@ public sealed partial class ImageViewerPage : Page
         {
             case nameof(ViewModel.Zoom):
                 ClampPan();
+                UpdateCursor();
                 break;
 
             case nameof(ViewModel.RotationDegrees):
@@ -362,7 +367,9 @@ public sealed partial class ImageViewerPage : Page
         StopZoomAnimation();
 
         _isPointerPressed = true;
+        _isPointerOverImage = true;
         _isDragging = false;
+        UpdateCursor();
         _pressPoint = GetScreenPoint(e);
         _dragStartPoint = _pressPoint;
         _dragStartPanX = PanTransform.X;
@@ -372,6 +379,9 @@ public sealed partial class ImageViewerPage : Page
 
     private void OnImageHostPointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        _isPointerOverImage = true;
+        UpdateCursor();
+
         if (!_isPointerPressed)
         {
             return;
@@ -394,6 +404,7 @@ public sealed partial class ImageViewerPage : Page
 
             // 进入拖动时重置基准：阈值内的微小位移不计入本次拖动。
             _isDragging = true;
+            UpdateCursor();
             _dragStartPoint = point;
             _dragStartPanX = PanTransform.X;
             _dragStartPanY = PanTransform.Y;
@@ -435,6 +446,7 @@ public sealed partial class ImageViewerPage : Page
         if (_isDragging)
         {
             _isDragging = false;
+            UpdateCursor();
             return;
         }
 
@@ -452,6 +464,7 @@ public sealed partial class ImageViewerPage : Page
     {
         _isPointerPressed = false;
         _isDragging = false;
+        UpdateCursor();
     }
 
     /// <summary>滚轮：按设置在缩放与翻页之间切换；Ctrl + 滚轮始终缩放，与设置无关。</summary>
