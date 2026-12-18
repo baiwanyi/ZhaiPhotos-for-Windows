@@ -39,6 +39,9 @@ public sealed partial class MainWindow
     /// <summary>遮罩淡出是否已挂起等待首个渲染帧；避免同一就绪状态重复订阅。</summary>
     private bool _isOverlayFadeArmed;
 
+    /// <summary>启动初始化是否已挂起等待首个渲染帧；避免根布局加载事件重复订阅。</summary>
+    private bool _isStartupInitializationArmed;
+
     /// <summary>淡出动画；必须持字段，否则 Storyboard 可能在播放中被回收。</summary>
     private Storyboard? _startupOverlayFade;
 
@@ -100,6 +103,25 @@ public sealed partial class MainWindow
 
     /// <summary>窗口首个渲染帧到达：开始遮罩淡出（订阅由 <see cref="DismissStartupOverlay"/> 解除）。</summary>
     private void OnStartupOverlayFirstFrame(object? sender, object e) => DismissStartupOverlay();
+
+    /// <summary>根布局加载后挂起启动初始化，等到窗口首个渲染帧再执行，确保遮罩先被呈现。</summary>
+    private void StartStartupInitializationAfterFirstFrame()
+    {
+        if (_isStartupInitializationArmed)
+        {
+            return;
+        }
+
+        _isStartupInitializationArmed = true;
+        CompositionTarget.Rendering += OnStartupInitializationFirstFrame;
+    }
+
+    /// <summary>窗口首个渲染帧到达：启动首屏与设置延后加载，避免在窗口可见前占用 UI 线程。</summary>
+    private void OnStartupInitializationFirstFrame(object? sender, object e)
+    {
+        CompositionTarget.Rendering -= OnStartupInitializationFirstFrame;
+        _ = InitializeAsync();
+    }
 
     /// <summary>淡出启动遮罩；幂等，重复调用无副作用。</summary>
     public void DismissStartupOverlay()

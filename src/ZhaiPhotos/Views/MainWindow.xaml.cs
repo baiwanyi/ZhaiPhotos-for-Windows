@@ -178,7 +178,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _startupOverlayTimer = DispatcherQueue.CreateTimer();
         InitializeStartupOverlay();
 
-        _ = InitializeAsync();
+        // 启动初始化推迟到窗口首个渲染帧之后（见 OnRootGridLoaded 与 MainWindow.Startup.cs）：
+        // 先让遮罩完成首帧呈现，再在遮罩下加载首屏，避免加载工作抢在窗口出现前占满 UI 线程。
         StartupTrace.Mark("MainWindow.ctor.end");
     }
 
@@ -235,7 +236,9 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         {
             // 设置已在 App.OnLaunched 预先加载，本窗口构造时已应用（主题/缩略图尺寸/视图模式），
             // 此处不再重复读盘与二次应用，直接进入首屏图库加载。
-            if (!_isStartupServicesDeferred)
+            // 文件激活的图库首屏由媒体打开完成后的 ResumeDeferredStartupAsync 补做：若媒体打开早于
+            // 首帧收场并已清掉 _isStartupServicesDeferred，仍按待处理文件激活标志跳过，避免重复加载。
+            if (!_isStartupServicesDeferred && !_hasPendingFileActivation)
             {
                 await LoadInitialGalleryAsync();
                 StartupTrace.Mark("MainWindow.gallery-reloaded");

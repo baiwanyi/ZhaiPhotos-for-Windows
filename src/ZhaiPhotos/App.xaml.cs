@@ -267,7 +267,10 @@ public partial class App : Application
     {
         try
         {
-            await Services.GetRequiredService<MediaHashBackfillService>().BackfillAllAsync(maxBatches: int.MaxValue);
+            // 整段放到线程池执行：首批的 SQLite 查询、采样文件读取与批量写回在首个 await 前全部
+            // 同步推进，直接在 UI 线程调用会阻塞窗口呈现（实测约 6 秒黑屏）。
+            await Task.Run(() => Services.GetRequiredService<MediaHashBackfillService>()
+                .BackfillAllAsync(maxBatches: int.MaxValue));
         }
         catch (Exception)
         {
