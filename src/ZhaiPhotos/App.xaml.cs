@@ -436,6 +436,11 @@ public partial class App : Application
     private ImageViewerWindow CreateLightweightViewer()
     {
         var viewer = Services.GetRequiredService<ImageViewerWindow>();
+        var viewModel = Services.GetRequiredService<ImageViewerViewModel>();
+
+        // 轻量模式没有主窗口，删除请求无人接管，此处自行删除未入库文件并推进播放列表。
+        viewModel.DeleteRequested += OnLightweightViewerDeleteRequested;
+        viewModel.PlaylistEmptied += (_, _) => viewer.Close();
 
         // 轻量模式没有主窗口应用主题，此处按用户设置给页面根指定一次。
         viewer.ViewerPage.RequestedTheme = MapTheme(Services.GetRequiredService<ISettingsService>().Current.Theme);
@@ -453,6 +458,17 @@ public partial class App : Application
         };
 
         return viewer;
+    }
+
+    /// <summary>轻量预览的删除请求：删除未入库文件，成功后推进播放列表（列表空则由 PlaylistEmptied 关闭窗口）。</summary>
+    private static async void OnLightweightViewerDeleteRequested(object? sender, MediaItem item)
+    {
+        var deleted = await Task.Run(() => RecycleBinHelper.SendToRecycleBin(item.Path));
+
+        if (deleted)
+        {
+            await Services.GetRequiredService<ImageViewerViewModel>().RemoveFromPlaylistAsync(item);
+        }
     }
 
     /// <summary>把文件加载进轻量预览的查看器；失败落盘留痕，不影响退出判断。</summary>

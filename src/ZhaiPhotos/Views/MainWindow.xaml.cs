@@ -103,6 +103,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         // 查看器移交放映：页面单例对窗口单例，构造期订阅一次即可（两者与主窗口同生命周期）。
         _viewer.SlideShowHandoffRequested += OnViewerSlideShowHandoffRequested;
+        _viewer.DeleteRequested += OnViewerDeleteRequested;
+        _viewer.PlaylistEmptied += OnViewerPlaylistEmptied;
 
         InitializeComponent();
 

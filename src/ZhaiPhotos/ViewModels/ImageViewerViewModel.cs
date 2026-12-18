@@ -43,7 +43,7 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     private readonly IImageEditService _editService;
     private readonly IThumbnailService _thumbnails;
 
-    private IReadOnlyList<MediaItem> _playlist = [];
+    private List<MediaItem> _playlist = [];
     private int _currentIndex;
 
     [ObservableProperty]
@@ -189,6 +189,9 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     /// <summary>用户请求把当前上下文移交幻灯片放映时触发；由外壳接管（关查看器、开放映窗口）。</summary>
     public event EventHandler? SlideShowHandoffRequested;
 
+    /// <summary>用户请求删除当前图片时触发；由外壳删除文件并清理图库索引。</summary>
+    public event EventHandler<MediaItem>? DeleteRequested;
+
     /// <summary>按最新设置应用查看器滚轮 / 缩放首选项。</summary>
     /// <param name="settings">当前设置快照。</param>
     public void ApplySettings(AppSettings settings)
@@ -224,7 +227,7 @@ public sealed partial class ImageViewerViewModel : ObservableObject
         SourceImage = null;
         PreviewImage = null;
 
-        _playlist = items;
+        _playlist = [.. items];
         _currentIndex = Math.Clamp(startIndex, 0, Math.Max(0, items.Count - 1));
 
         if (items.Count == 0)
@@ -332,6 +335,48 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     /// <summary>把当前上下文移交幻灯片放映：外壳收到事件后关闭查看器并打开放映窗口。</summary>
     [RelayCommand(CanExecute = nameof(HasMultipleItems))]
     public void HandoffSlideShow() => SlideShowHandoffRequested?.Invoke(this, EventArgs.Empty);
+
+    /// <summary>请求删除当前图片：仅发事件，文件删除与索引清理由外壳完成。</summary>
+    public void RequestDelete()
+    {
+        if (CurrentItem is not null)
+        {
+            DeleteRequested?.Invoke(this, CurrentItem);
+        }
+    }
+
+    /// <summary>外壳删除文件成功后，把该条目从播放列表移除并加载相邻项；列表清空则通知外壳关闭。</summary>
+    /// <param name="item">已删除的条目。</param>
+    public async Task RemoveFromPlaylistAsync(MediaItem item)
+    {
+        var index = _playlist.FindIndex(i => i.Id == item.Id || i.Path == item.Path);
+
+        if (index < 0)
+        {
+            return;
+        }
+
+        _playlist.RemoveAt(index);
+
+        if (_playlist.Count == 0)
+        {
+            _loadSequence++;
+            CurrentItem = null;
+            SourceImage = null;
+            PreviewImage = null;
+            PreviousImage = null;
+            OnPropertyChanged(nameof(DisplayImage));
+            PlaylistEmptied?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        // 删除项索引即下一张的新索引；删的是最后一张时回退到新的末项。
+        _currentIndex = Math.Min(index, _playlist.Count - 1);
+        await LoadCurrentAsync();
+    }
+
+    /// <summary>播放列表被删空时触发；外壳据此关闭查看器窗口。</summary>
+    public event EventHandler? PlaylistEmptied;
 
     /// <summary>把缩放比例钳制到上下限，供页面动画预计算目标值。</summary>
     /// <param name="value">待钳制的缩放比例。</param>

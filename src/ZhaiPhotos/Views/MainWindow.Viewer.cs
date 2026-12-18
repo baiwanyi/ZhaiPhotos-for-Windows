@@ -194,6 +194,43 @@ public sealed partial class MainWindow
         await OpenSlideShowAsync(candidates, start);
     }
 
+    /// <summary>查看器请求删除当前图片：复用图库删除链路（回收站 + 索引清理 + 通知），成功后推进播放列表。</summary>
+    /// <remarks>
+    /// 轻量预览模式（无主窗口）下本事件无订阅者，由查看器页自行按路径删除并关闭；
+    /// 有主窗口时走这里，确保图库与查看器状态一致。
+    /// </remarks>
+    private async void OnViewerDeleteRequested(object? sender, MediaItem item)
+    {
+        var target = _gallery.Items.FirstOrDefault(i => i.Id == item.Id || i.Item.Path == item.Path);
+
+        if (target is null)
+        {
+            // 文件激活打开的未入库条目不在图库集合中：直接删文件后推进。
+            var deleted = await DeleteUnindexedFileAsync(item);
+
+            if (deleted)
+            {
+                await _viewer.RemoveFromPlaylistAsync(item);
+            }
+
+            return;
+        }
+
+        var (_, failed) = await _gallery.DeleteFilesAsync([target]);
+
+        if (failed == 0)
+        {
+            await _viewer.RemoveFromPlaylistAsync(item);
+        }
+    }
+
+    /// <summary>删除未入库条目：仅移入回收站，不涉及索引。</summary>
+    private static Task<bool> DeleteUnindexedFileAsync(MediaItem item) =>
+        Task.Run(() => RecycleBinHelper.SendToRecycleBin(item.Path));
+
+    /// <summary>查看器播放列表被删空：关闭查看器窗口。</summary>
+    private void OnViewerPlaylistEmptied(object? sender, EventArgs e) => _imageViewerWindow?.Close();
+
     /// <summary>按领域模型打开视频播放器；供短片页「查看原视频」等非图库入口使用。</summary>
     /// <param name="item">媒体条目；非视频类型直接返回。</param>
     /// <remarks>与图库双击共用同一条装载链路，避免两套代码在「播放态切换」上各自漂移。</remarks>
