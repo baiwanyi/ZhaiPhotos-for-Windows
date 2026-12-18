@@ -14,6 +14,7 @@ using System;
 using System.IO;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ZhaiPhotos.Core.Utilities;
@@ -34,6 +35,9 @@ public sealed partial class MainWindow
 
     /// <summary>遮罩是否已开始淡出（幂等守卫；多路就绪信号只认第一次）。</summary>
     private bool _isStartupOverlayDismissed;
+
+    /// <summary>遮罩淡出是否已挂起等待首个渲染帧；避免同一就绪状态重复订阅。</summary>
+    private bool _isOverlayFadeArmed;
 
     /// <summary>淡出动画；必须持字段，否则 Storyboard 可能在播放中被回收。</summary>
     private Storyboard? _startupOverlayFade;
@@ -80,18 +84,22 @@ public sealed partial class MainWindow
     /// </remarks>
     public void NotifyFileActivationPending() => _hasPendingFileActivation = true;
 
-    /// <summary>外壳装配完成时调用：无待处理文件激活、根布局已加载且首屏收场后才淡出遮罩。</summary>
+    /// <summary>外壳装配完成时调用：无待处理文件激活、根布局已加载且首屏收场后，等到首个渲染帧再淡出遮罩。</summary>
     private void DismissStartupOverlayWhenIdle()
     {
-        if (_hasPendingFileActivation || !_isRootGridLoaded || !_isInitialGallerySettled)
+        if (_hasPendingFileActivation || !_isRootGridLoaded || !_isInitialGallerySettled || _isOverlayFadeArmed)
         {
             return;
         }
 
-        // 启动链优化后首屏可能早于窗口首次呈现完成：延后一个调度拍再开始淡出，
-        // 避免遮罩动画在窗口可见前跑完，表现为跳过启动图标。幂等由 DismissStartupOverlay 保证。
-        _ = DispatcherQueue.TryEnqueue(DismissStartupOverlay);
+        // 启动链优化后首屏可能早于窗口首次呈现完成：等到渲染循环的首帧再启动淡出，
+        // 避免 Storyboard 在窗口可见前推进完并折叠遮罩，表现为从黑屏直接进入应用。
+        _isOverlayFadeArmed = true;
+        CompositionTarget.Rendering += OnStartupOverlayFirstFrame;
     }
+
+    /// <summary>窗口首个渲染帧到达：开始遮罩淡出（订阅由 <see cref="DismissStartupOverlay"/> 解除）。</summary>
+    private void OnStartupOverlayFirstFrame(object? sender, object e) => DismissStartupOverlay();
 
     /// <summary>淡出启动遮罩；幂等，重复调用无副作用。</summary>
     public void DismissStartupOverlay()
@@ -99,6 +107,12 @@ public sealed partial class MainWindow
         if (_isStartupOverlayDismissed)
         {
             return;
+        }
+
+        if (_isOverlayFadeArmed)
+        {
+            CompositionTarget.Rendering -= OnStartupOverlayFirstFrame;
+            _isOverlayFadeArmed = false;
         }
 
         _isStartupOverlayDismissed = true;
