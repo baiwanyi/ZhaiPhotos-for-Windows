@@ -1,6 +1,6 @@
 /**
  * 设置页代码后置——偏好项（partial）。
- * 职责：主题、查看器（滚轮行为 / 缩放首选项）、幻灯片（播放顺序 / 切换模式 / 间隔 /
+ * 职责：主题、查看器（滚轮行为 / 缩放首选项 / 窗口形态）、幻灯片（播放顺序 / 切换模式 / 间隔 /
  *      片段时长上限 / 背景音乐与音量 / 动画 / 完整视频 / 静音播放 / 背景虚化）的
  *      控件回填与落盘。
  * 复用约定：全部经 SettingsViewModel 的属性 setter 落盘（内部广播通知外壳）；
@@ -25,6 +25,7 @@ public sealed partial class SettingsPage
     private int _themeIndex;
     private int _wheelModeIndex;
     private int _initialZoomIndex;
+    private int _windowModeIndex;
     private int _playOrderIndex;
     private int _transitionIndex;
     private int _backgroundMusicIndex;
@@ -57,6 +58,13 @@ public sealed partial class SettingsPage
     {
         get => _initialZoomIndex;
         set => SetField(ref _initialZoomIndex, value);
+    }
+
+    /// <summary>查看器窗口形态选择器的当前索引。</summary>
+    public int WindowModeIndex
+    {
+        get => _windowModeIndex;
+        set => SetField(ref _windowModeIndex, value);
     }
 
     /// <summary>幻灯片播放顺序选择器的当前索引。</summary>
@@ -113,6 +121,7 @@ public sealed partial class SettingsPage
         ThemeIndex = (int)ViewModel.Theme;
         WheelModeIndex = (int)ViewModel.ViewerWheelMode;
         InitialZoomIndex = (int)ViewModel.ViewerInitialZoom;
+        WindowModeIndex = (int)ViewModel.ViewerWindowMode;
         BackgroundMusicIndex = (int)ViewModel.SlideShowBackgroundMusic;
         BgmVolumeSlider.Value = ViewModel.SlideShowBackgroundMusicVolume * 100;
         ClipPresetSelector.SelectedIndex =
@@ -234,6 +243,17 @@ public sealed partial class SettingsPage
         }
 
         ViewModel.ViewerInitialZoom = (ViewerInitialZoom)InitialZoomSelector.SelectedIndex;
+    }
+
+    /// <summary>查看器窗口形态变更即落盘，下次打开图片时生效。</summary>
+    private void OnWindowModeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (WindowModeSelector.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        ViewModel.ViewerWindowMode = (ViewerWindowMode)WindowModeSelector.SelectedIndex;
     }
 
     /// <summary>幻灯片播放顺序变更即落盘。</summary>

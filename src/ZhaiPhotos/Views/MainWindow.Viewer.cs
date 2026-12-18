@@ -102,10 +102,22 @@ public sealed partial class MainWindow
             _imageViewerWindow = viewerWindow;
         }
 
+        ApplyViewerWindowMode(viewerWindow);
+
         viewerWindow.Activate();
         viewerWindow.ViewerPage.BeginOpen();
 
         await _viewer.LoadPlaylistAsync(items, Math.Max(0, index));
+    }
+
+    /// <summary>按设置应用查看器的主题与窗口形态；全屏为系统最大化，窗口为带标题栏的可调窗口。</summary>
+    /// <remarks>窗口每次打开新建，形态固定，无需响应设置即时切换。</remarks>
+    /// <param name="window">待设置的查看器窗口。</param>
+    private void ApplyViewerWindowMode(ImageViewerWindow window)
+    {
+        // 查看器窗口独立于主窗口内容树：显式下发主题，窗口态背景与系统按钮颜色才能跟随设置。
+        window.ViewerPage.RequestedTheme = App.MapTheme(_settings.Settings.Theme);
+        window.ApplyWindowMode(_settings.Settings.ViewerWindowMode == ViewerWindowMode.Fullscreen);
     }
 
     /// <summary>打开幻灯片放映窗口：以图库当前列表为候选（是否含视频按设置过滤），从指定条目起播。</summary>
@@ -254,6 +266,8 @@ public sealed partial class MainWindow
             viewerWindow.Closed += (_, _) => _imageViewerWindow = null;
             _imageViewerWindow = viewerWindow;
         }
+
+        ApplyViewerWindowMode(viewerWindow);
 
         viewerWindow.Activate();
         viewerWindow.ViewerPage.BeginOpen();

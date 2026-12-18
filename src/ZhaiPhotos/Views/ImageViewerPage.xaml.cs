@@ -121,6 +121,13 @@ public sealed partial class ImageViewerPage : Page
     /// <summary>承载本页的查看器窗口；关闭查看器统一经它收口（Close 触发本页 Unloaded 清理）。</summary>
     public ImageViewerWindow? Owner { get; set; }
 
+    /// <summary>
+    /// 按窗口形态切换背景：全屏态隐藏主题背景层以透出亚克力，窗口态显示跟随 RequestedTheme 的纯色背景。
+    /// </summary>
+    /// <param name="isFullscreen">是否处于全屏形态。</param>
+    public void ApplyWindowBackdrop(bool isFullscreen) =>
+        WindowBackdrop.Visibility = isFullscreen ? Visibility.Collapsed : Visibility.Visible;
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         // 获得焦点后键盘快捷键（左右翻页、空格播放）才会命中本页面。
@@ -133,8 +140,6 @@ public sealed partial class ImageViewerPage : Page
     }
 
     private void OnRotateRightClick(object sender, RoutedEventArgs e) => ViewModel.RotateRight();
-
-    private void OnCloseClick(object sender, RoutedEventArgs e) => CloseWithFade();
 
     /// <summary>
     /// 关闭查看器：图片从 100% 缩回 90% 并整体渐隐（入场动画的逆过程），
@@ -193,6 +198,9 @@ public sealed partial class ImageViewerPage : Page
         EntryScaleTransform.ScaleX = EntryStartScale;
         EntryScaleTransform.ScaleY = EntryStartScale;
         UpdateFailedHint();
+
+        // 背景层随当前窗口形态就位（窗口在 BeginOpen 前已 ApplyWindowMode）。
+        ApplyWindowBackdrop(Owner?.IsFullscreen ?? true);
 
         // 新窗口激活后焦点可能落在别处，重聚本页保证键盘快捷键可用。
         Focus(FocusState.Programmatic);

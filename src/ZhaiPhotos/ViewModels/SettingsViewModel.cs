@@ -206,6 +206,22 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>图片查看器的窗口形态；下次打开图片时生效。</summary>
+    public ViewerWindowMode ViewerWindowMode
+    {
+        get => _settings.Current.ViewerWindowMode;
+        set
+        {
+            if (_settings.Current.ViewerWindowMode == value)
+            {
+                return;
+            }
+
+            _ = SaveSettingsAsync(_settings.Current with { ViewerWindowMode = value });
+            OnPropertyChanged();
+        }
+    }
+
     /// <summary>幻灯片播放时选取下一张的顺序。</summary>
     public SlideShowPlayOrder SlideShowOrder
     {

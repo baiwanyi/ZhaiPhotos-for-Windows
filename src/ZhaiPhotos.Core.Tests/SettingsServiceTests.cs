@@ -153,6 +153,19 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.Null(service.Current.WebPasswordHash);
     }
 
+    [Fact]
+    public async Task LoadAsync_查看器窗口模式越界_钳制为全屏默认()
+    {
+        // 损坏配置里的非法枚举值必须钳制到合法默认，否则窗口形态切换会落到未定义分支。
+        await File.WriteAllTextAsync(_settingsPath, """{"viewerWindowMode":99,"viewerWheelMode":88}""");
+
+        var service = new JsonSettingsService(_settingsPath, new StubProtector());
+        await service.LoadAsync();
+
+        Assert.Equal(ViewerWindowMode.Fullscreen, service.Current.ViewerWindowMode);
+        Assert.Equal(ViewerWheelMode.Zoom, service.Current.ViewerWheelMode);
+    }
+
     /// <summary>Base64 变换式保护器：受保护值中不含明文子串，与真实加密的可观测行为一致。</summary>
     private sealed class StubProtector : IHashProtector
     {

@@ -1,7 +1,7 @@
 /**
  * 图片查看器视图模型（M3）。
  * 职责：管理当前查看的图片、缩放比例与旋转角度，
- *      以及滚轮行为（缩放 / 翻页）与打开时的缩放首选项（适应窗口 / 实际大小）；
+ *      以及滚轮行为（缩放 / 翻页）、打开时的缩放首选项（适应窗口 / 实际大小）与有边框标题栏展示信息；
  *      EXIF 信息仅用于方向校正显示角度。
  *      幻灯片放映已独立为 SlideShowViewModel，本类仅提供移交请求（由外壳接管当前上下文），
  *      不持有放映定时器与播放序列。
@@ -70,6 +70,14 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     /// 二者都未就绪时继续显示上一张，避免切换条目时闪现背景。</summary>
     public BitmapImage? DisplayImage => SourceImage ?? PreviewImage ?? PreviousImage;
 
+    partial void OnCurrentItemChanged(MediaItem? value)
+    {
+        OnPropertyChanged(nameof(TitleFileName));
+        OnPropertyChanged(nameof(FormatText));
+        OnPropertyChanged(nameof(DimensionsText));
+        OnPropertyChanged(nameof(FileSizeText));
+    }
+
     partial void OnSourceImageChanged(BitmapImage? value)
     {
         OnPropertyChanged(nameof(DisplayImage));
@@ -119,6 +127,52 @@ public sealed partial class ImageViewerViewModel : ObservableObject
 
     /// <summary>缩放比例的可读文本。</summary>
     public string ZoomText => $"{(int)Math.Round(Zoom * 100)}%";
+
+    /// <summary>有边框标题栏显示的文件名；无条目时为空。</summary>
+    public string TitleFileName => CurrentItem?.FileName ?? string.Empty;
+
+    /// <summary>有边框底栏显示的格式文本，取文件扩展名的大写形式；无扩展名时为空。</summary>
+    public string FormatText
+    {
+        get
+        {
+            var name = CurrentItem?.FileName;
+
+            if (string.IsNullOrEmpty(name))
+            {
+                return string.Empty;
+            }
+
+            var ext = Path.GetExtension(name);
+            return ext.Length > 1 ? ext[1..].ToUpperInvariant() : string.Empty;
+        }
+    }
+
+    /// <summary>有边框底栏显示的像素尺寸文本；索引未回填宽高时显示占位符。</summary>
+    public string DimensionsText =>
+        CurrentItem is { Width: > 0 } item && item.Height is > 0
+            ? $"{item.Width} × {item.Height}"
+            : string.Empty;
+
+    /// <summary>有边框底栏显示的文件大小文本。</summary>
+    public string FileSizeText => CurrentItem is null
+        ? string.Empty
+        : FormatFileSize(CurrentItem.FileSize);
+
+    private static string FormatFileSize(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double value = bytes;
+        var unitIndex = 0;
+
+        while (value >= 1024 && unitIndex < units.Length - 1)
+        {
+            value /= 1024;
+            unitIndex++;
+        }
+
+        return unitIndex == 0 ? $"{bytes} B" : $"{value:F1} {units[unitIndex]}";
+    }
 
     /// <summary>当前鼠标滚轮行为；由外壳经 ApplySettings 推送。</summary>
     public ViewerWheelMode ViewerWheelMode { get; private set; } = ViewerWheelMode.Zoom;

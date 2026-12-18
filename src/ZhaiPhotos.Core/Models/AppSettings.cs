@@ -97,6 +97,16 @@ public enum ViewerInitialZoom
     ActualSize = 1
 }
 
+/// <summary>图片查看器的窗口形态。</summary>
+public enum ViewerWindowMode
+{
+    /// <summary>全屏：无边框铺满所在显示器，背景透出桌面。</summary>
+    Fullscreen = 0,
+
+    /// <summary>窗口：无边框正常窗口，可拖动与调整大小。</summary>
+    Window = 1
+}
+
 /// <summary>排序依据。</summary>
 public enum MediaSortKey
 {
@@ -143,6 +153,9 @@ public sealed record AppSettings
 
     /// <summary>图片打开时的初始缩放方式。</summary>
     public ViewerInitialZoom ViewerInitialZoom { get; init; } = ViewerInitialZoom.FitToWindow;
+
+    /// <summary>图片查看器的窗口形态；下次打开图片时生效。</summary>
+    public ViewerWindowMode ViewerWindowMode { get; init; } = ViewerWindowMode.Fullscreen;
 
     /// <summary>幻灯片播放时选取下一张的顺序。</summary>
     public SlideShowPlayOrder SlideShowOrder { get; init; } = SlideShowPlayOrder.List;

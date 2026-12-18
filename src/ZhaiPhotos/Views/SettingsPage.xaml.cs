@@ -52,6 +52,7 @@ public sealed partial class SettingsPage : Page, INotifyPropertyChanged
         _themeIndex = (int)viewModel.Theme;
         _wheelModeIndex = (int)viewModel.ViewerWheelMode;
         _initialZoomIndex = (int)viewModel.ViewerInitialZoom;
+        _windowModeIndex = (int)viewModel.ViewerWindowMode;
         _playOrderIndex = (int)viewModel.SlideShowOrder;
         _transitionIndex = (int)viewModel.SlideShowTransition;
         _backgroundMusicIndex = (int)viewModel.SlideShowBackgroundMusic;

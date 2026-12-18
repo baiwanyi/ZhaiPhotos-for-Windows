@@ -40,6 +40,7 @@ public static class SettingsNormalizer
         var order = CoerceEnum(settings.SlideShowOrder, SlideShowPlayOrder.List);
         var wheelMode = CoerceEnum(settings.ViewerWheelMode, ViewerWheelMode.Zoom);
         var initialZoom = CoerceEnum(settings.ViewerInitialZoom, ViewerInitialZoom.FitToWindow);
+        var windowMode = CoerceEnum(settings.ViewerWindowMode, ViewerWindowMode.Fullscreen);
         var syncFrequency = CoerceEnum(settings.BackupSyncFrequency, BackupSyncFrequency.Manual);
 
         return settings with
@@ -52,6 +53,7 @@ public static class SettingsNormalizer
             SlideShowTransition = transition,
             ViewerWheelMode = wheelMode,
             ViewerInitialZoom = initialZoom,
+            ViewerWindowMode = windowMode,
             MusicLibraryPaths = NormalizeMusicPaths(settings.MusicLibraryPaths),
             BackupSyncFrequency = syncFrequency,
             BackupSyncFolder = NormalizeSyncFolder(settings.BackupSyncFolder)

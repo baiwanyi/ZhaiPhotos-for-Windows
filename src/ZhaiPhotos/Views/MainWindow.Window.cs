@@ -275,6 +275,12 @@ public sealed partial class MainWindow
             App.ApplyButtonHoverBrushes(root.ActualTheme == ElementTheme.Dark);
         }
 
+        // 查看器窗口独立于主窗口内容树，主题需同步到其页面，窗口态背景与按钮颜色才会跟随设置。
+        if (_imageViewerWindow is not null)
+        {
+            _imageViewerWindow.ViewerPage.RequestedTheme = App.MapTheme(settings.Theme);
+        }
+
         // SetThumbnailSizeAsync 的同步段先更新尺寸值，随后的 ApplyThumbnailSize
         // 触发的属性通知才能读到新值，顺序不可颠倒。
         _ = _gallery.SetThumbnailSizeAsync(settings.ThumbnailSize);

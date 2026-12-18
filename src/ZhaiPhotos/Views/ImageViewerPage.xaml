@@ -1,7 +1,8 @@
 <!--
-    图片查看器（Lightbox）：由独立无边框窗口（ImageViewerWindow）承载，主窗口保持原样；
-    窗口铺满所在显示器完整分辨率，背景为 DesktopAcrylic 毛玻璃（近似透出桌面）。
-    根层保持透明以露出亚克力；图像铺满视口并 Stretch=Uniform 自适应，
+    图片查看器（Lightbox）：由独立窗口（ImageViewerWindow）承载，主窗口保持原样；
+    全屏与窗口两种形态共用本页同一套组件，背景为 DesktopAcrylic 毛玻璃（近似透出桌面），
+    全屏无边框铺满所在显示器，窗口为带系统标题栏按钮的预设尺寸居中窗口。
+    图像铺满视口并 Stretch=Uniform 自适应，
     缩放（以光标为锚）、旋转与拖动平移由 ImageHost 的 TransformGroup 承担
     （声明顺序必须为 Translate→Rotate→Scale，平移才是屏幕空间语义；
     RenderTransformOrigin 让缩放与旋转绕视口中心）。
@@ -21,11 +22,18 @@
     mc:Ignorable="d">
 
     <!--
-        窗口根层：保持透明以露出窗口的 DesktopAcrylic 毛玻璃背景（近似透出桌面）；
-        本层不得设不透明背景，否则会完全盖住亚克力使其失效。
-        关闭查看器时本层整体淡出（露出纯毛玻璃）后再关闭窗口。
+        窗口根层：保持透明以露出 DesktopAcrylic 毛玻璃，自身不设整块不透明背景；
+        关闭查看器时本层整体淡出后再关闭窗口。
     -->
     <Grid x:Name="RootLayer">
+        <!--
+            窗口态主题背景：窗口态无亚克力（SystemBackdrop 已清空），由本层提供跟随
+            RequestedTheme 的纯色背景；全屏态隐藏以透出桌面毛玻璃。
+        -->
+        <Border
+            x:Name="WindowBackdrop"
+            Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+            Visibility="Collapsed"/>
 
         <!--
             图像交互层：接收滚轮/拖动/双击等指针输入。
@@ -260,36 +268,5 @@
             </StackPanel>
         </Border>
 
-        <!--
-            关闭按钮：常驻屏幕右上角（不随工具栏显隐），48x48，上/右间距 12。
-            按钮不在 ToolbarRoot 之内，深底白字的悬停/按下反馈经自身 Resources 覆盖主题键。
-        -->
-        <Button
-            Click="OnCloseClick"
-            Width="48"
-            Height="48"
-            Margin="12"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Top"
-            BorderThickness="0"
-            Background="Transparent"
-            ToolTipService.ToolTip="关闭（Esc）">
-            <Button.Resources>
-                <SolidColorBrush x:Key="ButtonForeground"
-                                 Color="#40FFFFFF"/>
-                <SolidColorBrush x:Key="ButtonForegroundPointerOver"
-                                 Color="#80FFFFFF"/>
-                <SolidColorBrush x:Key="ButtonForegroundPressed"
-                                 Color="#FFFFFF"/>
-                <SolidColorBrush x:Key="ButtonBackground"
-                                 Color="Transparent"/>
-                <SolidColorBrush x:Key="ButtonBackgroundPointerOver"
-                                 Color="#26FFFFFF"/>
-                <SolidColorBrush x:Key="ButtonBackgroundPressed"
-                                 Color="#40FFFFFF"/>
-            </Button.Resources>
-            <FontIcon FontSize="16"
-                      Glyph="&#xE8BB;"/>
-        </Button>
     </Grid>
 </Page>

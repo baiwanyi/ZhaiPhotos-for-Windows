@@ -684,6 +684,48 @@
                                 Height="1"
                                 Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
 
+                            <!-- 行：查看器窗口形态。选项顺序与 ViewerWindowMode 枚举一致（全屏 / 窗口）。 -->
+                            <Grid Style="{StaticResource SettingsRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- 窗口 E7F2 -->
+                                <FontIcon
+                                    Grid.Column="0"
+                                    Glyph="&#xE7C5;"
+                                    Style="{StaticResource SettingsRowIconStyle}"/>
+
+                                <StackPanel
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center">
+                                    <TextBlock
+                                        Style="{StaticResource BodyStrongTextBlockStyle}"
+                                        Text="图片查看"/>
+                                    <TextBlock
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Text="打开图片预览时使用的窗口形态"/>
+                                </StackPanel>
+
+                                <ComboBox
+                                    x:Name="WindowModeSelector"
+                                    Grid.Column="2"
+                                    MinWidth="140"
+                                    VerticalAlignment="Center"
+                                    SelectedIndex="{x:Bind WindowModeIndex, Mode=TwoWay}"
+                                    SelectionChanged="OnWindowModeSelectionChanged">
+                                    <ComboBoxItem Content="全屏"/>
+                                    <ComboBoxItem Content="窗口"/>
+                                </ComboBox>
+                            </Grid>
+
+                            <Border
+                                Height="1"
+                                Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+
                             <!-- 行：背景音乐。选项顺序与 BackgroundMusicMode 枚举一致（静音 / 混合 / 音乐库）。
                                  仅在幻灯片放映开启「静音播放」时生效。 -->
                             <Grid Style="{StaticResource SettingsRowStyle}">

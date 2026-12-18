@@ -420,6 +420,9 @@ public partial class App : Application
 
         var viewer = _lightweightViewer ??= CreateLightweightViewer();
 
+        var settings = Services.GetRequiredService<ISettingsService>().Current;
+        viewer.ApplyWindowMode(settings.ViewerWindowMode == ViewerWindowMode.Fullscreen);
+
         viewer.Activate();
         viewer.ViewerPage.BeginOpen();
 
@@ -578,7 +581,9 @@ public partial class App : Application
         services.AddSingleton<Func<SettingsPage>>(sp => () => sp.GetRequiredService<SettingsPage>());
         services.AddSingleton<Func<ShortPage>>(sp => () => sp.GetRequiredService<ShortPage>());
         services.AddSingleton<ImageViewerPage>();
-        services.AddTransient<ImageViewerWindow>();
+        services.AddTransient<ImageViewerWindow>(sp => new ImageViewerWindow(
+            sp.GetRequiredService<ImageViewerPage>(),
+            sp.GetRequiredService<ISettingsService>().Current.ViewerWindowMode == ViewerWindowMode.Fullscreen));
         services.AddSingleton<SlideShowPage>();
         services.AddTransient<SlideShowWindow>();
         services.AddSingleton<VideoPlayerPage>();
