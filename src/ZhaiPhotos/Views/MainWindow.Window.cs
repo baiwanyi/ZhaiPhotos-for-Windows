@@ -50,7 +50,7 @@ public sealed partial class MainWindow
         UpdateLogoImage();
         TryStartPostStartupMaintenance();
         DismissStartupOverlayWhenIdle();
-        StartStartupInitializationAfterFirstFrame();
+        ScheduleStartupInitializationAfterFirstFrame();
         StartupTrace.Mark("RootGrid.loaded.end");
     }
 
