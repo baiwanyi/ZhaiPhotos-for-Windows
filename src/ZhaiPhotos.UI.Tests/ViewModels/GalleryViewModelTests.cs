@@ -28,6 +28,9 @@ public sealed class GalleryViewModelTests
 
         public MediaQuery? LastQuery { get; private set; }
 
+        /// <summary>QueryAsync 调用次数，用于断言幂等守卫不重复查询。</summary>
+        public int QueryCallCount { get; private set; }
+
         public Task UpsertBatchAsync(IReadOnlyList<MediaItem> items, CancellationToken cancellationToken = default)
         {
             Items.AddRange(items);
@@ -73,6 +76,7 @@ public sealed class GalleryViewModelTests
         public Task<IReadOnlyList<MediaItem>> QueryAsync(
             MediaQuery query, CancellationToken cancellationToken = default)
         {
+            QueryCallCount++;
             LastQuery = query;
             var matched = Items
                 .Where(i => query.Kind is null || i.Kind == query.Kind)
@@ -156,6 +160,9 @@ public sealed class GalleryViewModelTests
 
         public List<FavoriteEntry> Entries { get; } = [];
 
+        /// <summary>QueryAsync 调用次数，用于断言幂等守卫不重复查询。</summary>
+        public int QueryCallCount { get; private set; }
+
         public Task SetFavoriteAsync(
             IReadOnlyList<string> contentHashes, bool isFavorite, CancellationToken cancellationToken = default)
         {
@@ -197,12 +204,15 @@ public sealed class GalleryViewModelTests
             Task.FromResult(0);
 
         public Task<IReadOnlyList<FavoriteEntry>> QueryAsync(
-            FavoriteQuery query, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<FavoriteEntry>>(
+            FavoriteQuery query, CancellationToken cancellationToken = default)
+        {
+            QueryCallCount++;
+            return Task.FromResult<IReadOnlyList<FavoriteEntry>>(
                 [.. Entries
                     .Where(entry => query.Kind is null || entry.Item.Kind == query.Kind)
                     .Skip(query.Skip)
                     .Take(query.Take)]);
+        }
 
         public Task<int> CountByQueryAsync(FavoriteQuery query, CancellationToken cancellationToken = default) =>
             Task.FromResult(Entries.Count(entry => query.Kind is null || entry.Item.Kind == query.Kind));
@@ -388,6 +398,57 @@ public sealed class GalleryViewModelTests
         await viewModel.ReloadAsync();
 
         Assert.Equal(3, viewModel.Items.Count);
+    }
+
+    [Fact]
+    public async Task ApplyNavigationFilterAsync_首次全图根筛选_即使初始状态相同也必须加载()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        repository.Items.Add(CreateMedia(1, MediaKind.Image));
+        var viewModel = CreateViewModel(repository);
+
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: false);
+
+        Assert.Equal(1, repository.QueryCallCount);
+    }
+
+    [Fact]
+    public async Task ApplyNavigationFilterAsync_相同根筛选重复调用_只加载一次()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        repository.Items.Add(CreateMedia(1, MediaKind.Image));
+        var favorites = new InMemoryFavoriteRepository();
+        favorites.Entries.Add(new FavoriteEntry
+        {
+            Item = CreateMedia(1, MediaKind.Image, isFavorite: true)
+        });
+        var viewModel = CreateViewModel(repository, favorites);
+
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: true);
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: true);
+
+        Assert.Equal(1, favorites.QueryCallCount);
+        Assert.Equal(0, repository.QueryCallCount);
+    }
+
+    [Fact]
+    public async Task ApplyNavigationFilterAsync_收藏与图库来回切换_各自重新加载()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        repository.Items.Add(CreateMedia(1, MediaKind.Image));
+        var favorites = new InMemoryFavoriteRepository();
+        favorites.Entries.Add(new FavoriteEntry
+        {
+            Item = CreateMedia(1, MediaKind.Image, isFavorite: true)
+        });
+        var viewModel = CreateViewModel(repository, favorites);
+
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: true);
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: false);
+        await viewModel.ApplyNavigationFilterAsync(null, onlyFavorites: true);
+
+        Assert.Equal(2, favorites.QueryCallCount);
+        Assert.Equal(1, repository.QueryCallCount);
     }
 
     [Fact]
@@ -808,8 +869,68 @@ public sealed class GalleryViewModelTests
 
         await viewModel.ApplyFavoritesOnlyAsync(true);
 
-        Assert.Equal(900.0 / 1600.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
+        var vm = Assert.Single(viewModel.Items);
+        var start = DateTimeOffset.UtcNow;
+
+        while (Math.Abs(vm.AspectRatio - 900.0 / 1600.0) > 0.0001
+               && DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(2))
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.Equal(900.0 / 1600.0, vm.AspectRatio, precision: 4);
         Assert.Contains(item.Path, thumbnails.DimensionRequests);
+    }
+
+    [Fact]
+    public async Task ApplyFavoritesOnlyAsync_缺尺寸收藏条目_首屏先呈现再后台回填宽高并写回索引()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        var favorites = new InMemoryFavoriteRepository();
+        var item = CreateMedia(8, MediaKind.Image) with { ContentHash = "hash-8" };
+        favorites.Entries.Add(new FavoriteEntry { Item = item });
+
+        var thumbnails = new StubThumbnailService();
+        var probeGate = new TaskCompletionSource<(int Width, int Height)?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        thumbnails.DimensionHandler = (_, _) => probeGate.Task;
+
+        var viewModel = CreateViewModel(repository, favorites, thumbnails: thumbnails);
+
+        // 探测尚未完成时加载就返回：首屏已按库内尺寸（缺失则方图占位）呈现，不等待文件头探测。
+        await viewModel.ApplyFavoritesOnlyAsync(true);
+        var vm = Assert.Single(viewModel.Items);
+        Assert.False(viewModel.IsQuerying);
+        Assert.Equal(1.0, vm.AspectRatio, precision: 4);
+        Assert.Empty(repository.MetadataUpdates);
+
+        var start = DateTimeOffset.UtcNow;
+
+        while (!thumbnails.HasDimensionRequest(item.Path)
+               && DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(2))
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(thumbnails.HasDimensionRequest(item.Path));
+        probeGate.SetResult((900, 1600));
+
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+
+        while ((Math.Abs(vm.AspectRatio - 900.0 / 1600.0) > 0.0001 || repository.MetadataUpdates.Count == 0)
+               && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(5);
+        }
+
+        // 探测结果回填当前页比例与条目宽高，并只回写已有索引行的宽高列。
+        Assert.Equal(900.0 / 1600.0, vm.AspectRatio, precision: 4);
+        Assert.Equal(900, vm.Item.Width);
+        Assert.Equal(1600, vm.Item.Height);
+        var update = Assert.Single(repository.MetadataUpdates);
+        Assert.Equal(8, update.Id);
+        Assert.Equal(900, update.Result?.Width);
+        Assert.Equal(1600, update.Result?.Height);
     }
 
     [Fact]

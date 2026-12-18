@@ -26,8 +26,20 @@ public sealed partial class MainWindow
 {
     private double _lastRasterizationScale;
 
+    /// <summary>根布局是否已加载完成：与首屏加载结论共同决定备份等后置任务能否启动。</summary>
+    private bool _isRootGridLoaded;
+
+    /// <summary>首屏加载是否已收场（成功或异常均置位），用于错开备份同步等维护任务。</summary>
+    private bool _isInitialGallerySettled;
+
+    /// <summary>首屏后的备份同步与旧备份清理是否已启动，确保只调度一次。</summary>
+    private bool _isPostStartupMaintenanceStarted;
+
     private void OnRootGridLoaded(object sender, RoutedEventArgs e)
     {
+        StartupTrace.Mark("RootGrid.loaded.begin");
+        _isRootGridLoaded = true;
+
         // 根布局加载后把焦点移到导航栏，避免搜索框一启动就获得焦点并显示输入光标。
         _ = NavigationViewControl.Focus(FocusState.Programmatic);
         UpdateTitleBarPassthrough();
@@ -36,6 +48,20 @@ public sealed partial class MainWindow
         RootGrid.XamlRoot.Changed += OnXamlRootChanged;
         SyncThumbnailScale();
         UpdateLogoImage();
+        TryStartPostStartupMaintenance();
+        StartupTrace.Mark("RootGrid.loaded.end");
+    }
+
+    /// <summary>首屏列表呈现且根布局加载完成后，启动备份同步与旧备份清理，错开启动查询与缩略图解码高峰。</summary>
+    private void TryStartPostStartupMaintenance()
+    {
+        if (!_isRootGridLoaded || !_isInitialGallerySettled || _isPostStartupMaintenanceStarted)
+        {
+            return;
+        }
+
+        _isPostStartupMaintenanceStarted = true;
+        StartupTrace.Mark("MainWindow.post-startup-maintenance");
 
         // 备份同步：应用非常驻，「每天/每周/每月」只能靠启动时判一次是否超期并补做。
         // fire-and-forget：同步失败只更新设置页状态文案，不影响启动路径。
@@ -249,7 +275,8 @@ public sealed partial class MainWindow
         _slideShowWindow?.Page.ViewModel.ApplySettings(settings);
 
         // 片段区间档位：短片页同样不反向依赖设置服务，与幻灯片共用 ClipRangePlanner 规则。
-        _shortPage.ViewModel.ApplySettings(settings);
+        // 短片页按需创建：尚未创建时无需推送（创建工厂会补应用当前设置）。
+        _shortPage?.ViewModel.ApplySettings(settings);
 
         NotifyTargetChanged();
     }

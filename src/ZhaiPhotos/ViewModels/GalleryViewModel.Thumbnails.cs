@@ -11,6 +11,7 @@
 
 using System.Collections.Concurrent;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
@@ -205,6 +206,44 @@ public sealed partial class GalleryViewModel
         return results;
     }
 
+    /// <summary>列表呈现后补探测缺失尺寸：结果回填当前页仍在显示的条目，并写回索引供下次冷启动复用。</summary>
+    /// <param name="sources">本页可探测来源（已排除本地缺失的收藏条目）。</param>
+    /// <param name="sequence">发起时的加载代数；过期结果不得回填界面。</param>
+    /// <param name="cancellationToken">代数级取消令牌；切换视图或翻页后停止探测与持久化。</param>
+    private async Task BackfillProbedDimensionsAsync(
+        IReadOnlyList<MediaItem> sources,
+        int sequence,
+        CancellationToken cancellationToken)
+    {
+        var dimensions = await ProbeMissingDimensionsAsync(sources, cancellationToken).ConfigureAwait(false);
+        StartupTrace.Mark("Gallery.dimensions-probed", $"{dimensions.Count} 条");
+
+        if (dimensions.Count == 0 || sequence != _loadSequence)
+        {
+            return;
+        }
+
+        await _dispatcherQueue.EnqueueAsync(() =>
+        {
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            foreach (var vm in _items)
+            {
+                if (vm.Item.Width is null
+                    && vm.Item.Height is null
+                    && dimensions.TryGetValue(vm.Item.Path, out var size))
+                {
+                    vm.SetDimensions(size.Width, size.Height);
+                }
+            }
+        }).ConfigureAwait(false);
+
+        await PersistProbedDimensionsAsync(sources, dimensions, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>为重置路径的首屏分批加载缩略图：首屏批同步等待保撤层时序，余量交调度器。</summary>
     /// <param name="pending">待加载缩略图的条目（本页全部新增）。</param>
     /// <param name="sequence">发起时的加载代数；切换视图后立即中止首屏批。</param>
@@ -221,8 +260,11 @@ public sealed partial class GalleryViewModel
             return;
         }
 
+        StartupTrace.Mark("Gallery.thumbnail-first-screen.begin", $"{pending.Count} 条");
+
         // 首屏优先：虚拟化下可见约 40 条，先保证首屏出图。
         await SubmitThumbnailBatchesAsync(pending.Take(FirstScreenSubmitCount).ToList(), sequence);
+        StartupTrace.Mark("Gallery.thumbnail-first-screen.done");
 
         if (pending.Count <= FirstScreenSubmitCount || sequence != _loadSequence)
         {

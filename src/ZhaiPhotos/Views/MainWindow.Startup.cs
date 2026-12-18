@@ -16,6 +16,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
+using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.Views;
 
@@ -100,6 +101,7 @@ public sealed partial class MainWindow
 
         _isStartupOverlayDismissed = true;
         _startupOverlayTimer.Stop();
+        StartupTrace.Mark("overlay.dismiss.begin");
 
         var fade = new DoubleAnimation
         {
@@ -117,7 +119,11 @@ public sealed partial class MainWindow
 
         // 必须折叠而不是留一层透明：铺满画面的透明层会打断视频的硬件覆盖（zero-copy）
         // 呈现路径，迫使每帧经合成器混合（4K 下每帧数十 MB 拷贝）。
-        _startupOverlayFade.Completed += (_, _) => StartupOverlay.Visibility = Visibility.Collapsed;
+        _startupOverlayFade.Completed += (_, _) =>
+        {
+            StartupOverlay.Visibility = Visibility.Collapsed;
+            StartupTrace.Mark("overlay.dismiss.end");
+        };
         _startupOverlayFade.Begin();
 
         // 让路的启动初始化在此一并收场：媒体打开完成的正常收场与 8 秒兜底都会走到本方法，

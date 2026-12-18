@@ -20,6 +20,7 @@ using Microsoft.UI.Xaml.Controls;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.Core.Services;
+using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
@@ -280,6 +281,22 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     /// <param name="onlyFavorites">是否仅显示收藏条目。</param>
     public Task ApplyNavigationFilterAsync(MediaKind? kind, bool onlyFavorites)
     {
+        // 启动期左栏选中项与统一初始化入口可能同拍触发同一根筛选：状态已一致且已有加载发起
+        //（非失败态）时跳过重复查询，避免前一次刚启动就被下一次作废并重复刷新 UI 加载态。
+        var isSameRootFilter = _kindFilter == kind
+            && _onlyFavorites == onlyFavorites
+            && _categoryFilter is null
+            && _directoryPath is null
+            && _favoriteGroupId is null
+            && !_onlyUngrouped
+            && !IsLoadFailed
+            && _loadSequence > 0;
+
+        if (isSameRootFilter)
+        {
+            return Task.CompletedTask;
+        }
+
         _kindFilter = kind;
         _onlyFavorites = onlyFavorites;
         _categoryFilter = null;
@@ -658,6 +675,8 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
     private async Task ExecuteLoadAsync(bool reset, bool relist = true)
     {
+        StartupTrace.Mark("Gallery.load.begin", reset ? "reset" : "more");
+
         // 不以 IsLoading 提前返回：快速切换文件夹时旧加载往往仍在途（尺寸预取与缩略图解码耗时），
         // 吞掉新请求会表现为「点了没反应」的卡顿。改为最新请求胜出——旧任务在各阶段检查代数后放弃。
         var sequence = ++_loadSequence;
@@ -801,24 +820,18 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 sourceItems = [.. page.Select(item => (item, false))];
             }
 
-            // 显示骨架前补齐当前页缺失的宽高比（只读文件头，已有宽高/内存缓存命中跳过）：
-            // 等高布局与骨架屏从首帧即按真实比例呈现，不再先方图后等高重排。
-            // 收藏内容固定不索引；这里只探测本地文件仍在且宽高确实缺失的条目，缺失收藏不探测。
+            StartupTrace.Mark("Gallery.page-queried", $"{pageCount} 条");
+
+            // 缺失宽高不在首屏呈现前阻塞：先按库内已有尺寸构造并呈现列表/骨架屏，
+            // 再由后台补探测（只读文件头，已有宽高/内存缓存命中跳过），结果分批回填当前页比例。
+            // 收藏内容固定不索引；只探测本地文件仍在且宽高确实缺失的条目，缺失收藏不探测。
             List<MediaItem> probeSource = [
                 .. sourceItems.Where(entry => !entry.IsMissing).Select(entry => entry.Item)
             ];
-            var dimensions = await ProbeMissingDimensionsAsync(probeSource, prefetchToken).ConfigureAwait(false);
-            await PersistProbedDimensionsAsync(probeSource, dimensions, prefetchToken).ConfigureAwait(false);
 
             foreach (var (sourceItem, isMissing) in sourceItems)
             {
-                var item = dimensions.TryGetValue(sourceItem.Path, out var size)
-                    && sourceItem.Width is null
-                    && sourceItem.Height is null
-                    ? sourceItem with { Width = size.Width, Height = size.Height }
-                    : sourceItem;
-
-                pageVms.Add(new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore, isMissing));
+                pageVms.Add(new MediaItemViewModel(sourceItem, _thumbnails.LoadThumbnailAsyncCore, isMissing));
             }
 
             List<MediaItemViewModel> pending = [];
@@ -907,6 +920,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 // 被瘦身条目的重解改由页面按视口窗口经 RestoreEvictedInWindowAsync 驱动。
                 pending = added;
             });
+            StartupTrace.Mark("Gallery.items-replaced", $"{pageVms.Count} 条");
 
             if (sequence != _loadSequence)
             {
@@ -922,6 +936,14 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
             // 首屏展示不等待缩略图解码：列表/骨架屏已通过上方撤除加载态呈现，缩略图在后台渐进加载。
             _ = RunBackgroundAsync(LoadThumbnailsForVisibleItemsAsync(pending, _loadSequence));
+
+            // 缺失宽高在列表呈现后补探测：结果只回填仍在当前页的条目并写回索引，不阻塞加载。
+            if (probeSource.Count > 0)
+            {
+                _ = RunBackgroundAsync(BackfillProbedDimensionsAsync(probeSource, sequence, prefetchToken));
+            }
+
+            StartupTrace.Mark("Gallery.background-dispatched");
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
         {

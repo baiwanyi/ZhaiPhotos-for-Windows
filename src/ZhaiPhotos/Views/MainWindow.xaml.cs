@@ -35,8 +35,10 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     private readonly FavoriteGroupViewModel _favoriteGroups;
     private readonly IThumbnailService _thumbnails;
     private readonly GalleryPage _galleryPage;
-    private readonly SettingsPage _settingsPage;
-    private readonly ShortPage _shortPage;
+    private readonly Func<SettingsPage> _settingsPageFactory;
+    private readonly Func<ShortPage> _shortPageFactory;
+    private SettingsPage? _settingsPage;
+    private ShortPage? _shortPage;
 
     private readonly BackupViewModel _backup;
 
@@ -53,8 +55,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     /// <param name="backup">数据备份视图模型，负责启动时的备份同步检查。</param>
     /// <param name="thumbnails">缩略图服务，用于同步显示缩放比。</param>
     /// <param name="galleryPage">图库页实例。</param>
-    /// <param name="settingsPage">设置页实例。</param>
-    /// <param name="shortPage">Short 页实例。</param>
+    /// <param name="settingsPageFactory">设置页延迟创建工厂：首次导航到设置页时才解析 XAML。</param>
+    /// <param name="shortPageFactory">短片页延迟创建工厂：首次导航到片段页时才解析 XAML。</param>
     public MainWindow(
         ShellViewModel shell,
         GalleryViewModel gallery,
@@ -65,10 +67,11 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         BackupViewModel backup,
         IThumbnailService thumbnails,
         GalleryPage galleryPage,
-        SettingsPage settingsPage,
-        ShortPage shortPage)
+        Func<SettingsPage> settingsPageFactory,
+        Func<ShortPage> shortPageFactory)
     {
         ArgumentNullException.ThrowIfNull(shell);
+        StartupTrace.Mark("MainWindow.ctor.begin");
         ArgumentNullException.ThrowIfNull(gallery);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(viewer);
@@ -77,8 +80,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         ArgumentNullException.ThrowIfNull(backup);
         ArgumentNullException.ThrowIfNull(thumbnails);
         ArgumentNullException.ThrowIfNull(galleryPage);
-        ArgumentNullException.ThrowIfNull(settingsPage);
-        ArgumentNullException.ThrowIfNull(shortPage);
+        ArgumentNullException.ThrowIfNull(settingsPageFactory);
+        ArgumentNullException.ThrowIfNull(shortPageFactory);
 
         _shell = shell;
         _gallery = gallery;
@@ -89,13 +92,14 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _backup = backup;
         _thumbnails = thumbnails;
         _galleryPage = galleryPage;
-        _settingsPage = settingsPage;
-        _shortPage = shortPage;
+        _settingsPageFactory = settingsPageFactory;
+        _shortPageFactory = shortPageFactory;
 
         // 查看器移交放映：页面单例对窗口单例，构造期订阅一次即可（两者与主窗口同生命周期）。
         _viewer.SlideShowHandoffRequested += OnViewerSlideShowHandoffRequested;
 
         InitializeComponent();
+        StartupTrace.Mark("MainWindow.ctor.xaml");
 
         // 标题栏延伸进客户区：顶部拖拽区由系统管理，交互控件经 Passthrough 放行指针事件。
         // 系统标题栏按钮默认高度为 32 DIP，须切换为 Tall（48 DIP）才能与 48 高的标题栏行对齐。
@@ -123,9 +127,9 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         // AppWindow 为 WinUI 3 的 Window 内置属性，无需另行获取。
         RootGrid.DataContext = this;
 
-        // 图库页需要回调主窗口以打开查看器；设置页需要主窗口的 WindowId 归属文件夹选择器。
+        // 图库页需要回调主窗口以打开查看器；设置页需要主窗口的 WindowId 归属文件夹选择器，
+        // 其归属在延迟解析工厂首次创建时补齐。
         _galleryPage.Owner = this;
-        _settingsPage.Owner = this;
 
         _shell.SettingsChanged += OnSettingsChanged;
 
@@ -155,13 +159,11 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         // 左栏「分类」子项才能与「图库」子项一样随应用启动展开显示。
         _ = _categories.LoadAsync();
 
-        // 收藏分组同样在设置页 InitializeAsync 里加载，主窗口须先加载一次，
-        // 左栏收藏夹子项才能在启动进入收藏夹时就位。
-        _ = _favoriteGroups.LoadAsync();
-
-        // 启动默认进入收藏夹：按 Tag 定位，避免依赖菜单项的排列顺序。
-        NavigationViewControl.SelectedItem =
-            FindNavItem(NavigationViewControl.MenuItems, "Favorites") ?? NavigationViewControl.MenuItems[0];
+        // 收藏分组加载随设置页数据延后到首屏呈现后（见 LoadSettingsAfterFirstScreenAsync），
+        // 避免与首屏收藏查询争抢数据库连接；加载完成后 CollectionChanged 自动补齐左栏子项。
+        // 启动默认进入收藏夹：由统一初始化入口确定首屏筛选与左栏选中态，
+        // 不在构造期通过 SelectedItem 触发导航事件（避免与首屏加载重复）。
+        PrepareInitialFavoritesNavigation();
 
         ApplySettings(_shell.Settings);
 
@@ -171,6 +173,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         InitializeStartupOverlay();
 
         _ = InitializeAsync();
+        StartupTrace.Mark("MainWindow.ctor.end");
     }
 
     /// <inheritdoc />
@@ -224,18 +227,13 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     {
         try
         {
-            await _shell.InitializeAsync();
-
-            // 左栏图库分组的子项由扫描源集合驱动，启动时加载一次；
-            // 后续增删经 CollectionChanged 自动同步，此处无需反复调用。
-            await _settings.LoadCommand.ExecuteAsync(null);
-
-            // 图库首屏（查库 + 200 条视图模型 + 缩略图解码）是启动链上最重的一段，且大部分要回
-            // UI 线程执行：本次启动要立即打开媒体时让它让路，由媒体打开的收场补做
-            // （见 ResumeDeferredStartupAsync），否则它会与视频打开抢同一个线程。
+            // 设置已在 App.OnLaunched 预先加载，本窗口构造时已应用（主题/缩略图尺寸/视图模式），
+            // 此处不再重复读盘与二次应用，直接进入首屏图库加载。
             if (!_isStartupServicesDeferred)
             {
-                await _gallery.ReloadCommand.ExecuteAsync(null);
+                await LoadInitialGalleryAsync();
+                StartupTrace.Mark("MainWindow.gallery-reloaded");
+                ScheduleSettingsLoadAfterFirstScreen();
             }
         }
         catch (Exception ex)
@@ -245,6 +243,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         // 外壳装配收场（含上面的失败路径）：没有待处理的文件激活时结束启动遮罩；
         // 有文件激活时由打开媒体的链路负责，此处提前淡出会让用户看到尚未就绪的窗口。
+        StartupTrace.Mark("MainWindow.initialize-end");
         DismissStartupOverlayWhenIdle();
 
         // 局域网共享不跨会话恢复：复位上次未正常退出残留的开启状态，
@@ -277,6 +276,34 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
+    /// <summary>按需解析设置页单例：启动时不构造其 XAML 与内嵌分类页，首次进入设置页才解析。</summary>
+    /// <returns>设置页实例。</returns>
+    private SettingsPage GetSettingsPage()
+    {
+        if (_settingsPage is null)
+        {
+            _settingsPage = _settingsPageFactory();
+            _settingsPage.Owner = this;
+            StartupTrace.Mark("SettingsPage.resolved");
+        }
+
+        return _settingsPage;
+    }
+
+    /// <summary>按需解析短片页单例：首次进入片段页才构造其 XAML，创建时补应用当前视图设置。</summary>
+    /// <returns>短片页实例。</returns>
+    private ShortPage GetShortPage()
+    {
+        if (_shortPage is null)
+        {
+            _shortPage = _shortPageFactory();
+            _shortPage.ViewModel.ApplySettings(_shell.Settings);
+            StartupTrace.Mark("ShortPage.resolved");
+        }
+
+        return _shortPage;
+    }
+
     /// <summary>登记启动后台初始化延后（本次启动带文件激活，见 App.ShowMainWindowAsync）。</summary>
     /// <remarks>
     /// 由 App 在主窗口构造完成的同一同步块内调用，必然早于 InitializeAsync 读该标记，
@@ -302,12 +329,36 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         try
         {
             await App.ResumeBackgroundServicesAsync();
-            await _gallery.ReloadCommand.ExecuteAsync(null);
+            await LoadInitialGalleryAsync();
+            ScheduleSettingsLoadAfterFirstScreen();
         }
         catch (Exception ex)
         {
             // fire-and-forget 调用链：异常必须落盘，否则表现为「图库一直空着」且无任何痕迹。
             AppLog.Error("Shell", "补做延后的启动初始化失败。", ex);
+        }
+    }
+
+    /// <summary>首屏列表呈现后再加载设置页数据（扫描源、身份状态、活跃会话），避免与首屏查询/解码争抢 UI 与磁盘。</summary>
+    private void ScheduleSettingsLoadAfterFirstScreen() => _ = LoadSettingsAfterFirstScreenAsync();
+
+    private async Task LoadSettingsAfterFirstScreenAsync()
+    {
+        try
+        {
+            await _favoriteGroups.LoadAsync();
+            StartupTrace.Mark("MainWindow.favorite-groups-loaded");
+            await _settings.LoadFoldersAsync();
+            StartupTrace.Mark("MainWindow.folders-loaded");
+            await _settings.RefreshIdentityStatusAsync();
+            StartupTrace.Mark("MainWindow.identity-refreshed");
+            await _settings.RefreshActiveSessionsAsync();
+            StartupTrace.Mark("MainWindow.sessions-refreshed");
+        }
+        catch (Exception ex)
+        {
+            // fire-and-forget：失败必须落盘，不影响已呈现的图库首屏。
+            AppLog.Error("Shell", "后台加载设置页数据失败。", ex);
         }
     }
 

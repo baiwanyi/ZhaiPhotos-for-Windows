@@ -60,10 +60,15 @@ public partial class App : Application
     /// <summary>全局服务提供器，供需要解析依赖的界面代码使用。</summary>
     public static ServiceProvider Services { get; private set; } = null!;
 
+    /// <summary>后台执行的旧收藏迁移任务；收藏首屏查询前须等待其完成。</summary>
+    public static Task LegacyFavoritesMigrationTask { get; private set; } = Task.CompletedTask;
+
     /// <summary>初始化应用程序对象、构建依赖注入容器并完成数据目录与数据库初始化。</summary>
     public App()
     {
+        StartupTrace.Mark("App.ctor.begin");
         InitializeComponent();
+        StartupTrace.Mark("App.ctor.resources");
         UnhandledException += OnUnhandledException;
 
         _mainInstance = AppInstance.FindOrRegisterForKey(SingleInstanceKey);
@@ -71,6 +76,7 @@ public partial class App : Application
         // 非主实例：不建库也不建容器，由 OnLaunched 把激活转交主实例后退出。
         if (!_mainInstance.IsCurrent)
         {
+            StartupTrace.Mark("App.ctor.secondary-instance");
             return;
         }
 
@@ -83,15 +89,17 @@ public partial class App : Application
 
         var initializer = new SqliteDatabaseInitializer(AppPaths.DatabasePath);
         initializer.Initialize();
+        StartupTrace.Mark("App.ctor.db-init");
 
         Services = ConfigureServices(initializer.ConnectionString);
+        StartupTrace.Mark("App.ctor.services");
 
-        // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，需要同步完成，
-        // 否则首屏打开收藏夹读到的仍是空收藏；迁移只对旧收藏条目计算内容指纹。
-        Services.GetRequiredService<IFavoriteRepository>()
-            .MigrateLegacyFavoritesAsync(MediaContentHasher.TryComputeHash)
-            .GetAwaiter()
-            .GetResult();
+        // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，改由后台线程推进，
+        // 不阻塞窗口创建；收藏首屏加载前会等待本任务完成，避免读到迁移前的空收藏。
+        LegacyFavoritesMigrationTask = Task.Run(() =>
+            Services.GetRequiredService<IFavoriteRepository>()
+                .MigrateLegacyFavoritesAsync(MediaContentHasher.TryComputeHash));
+        StartupTrace.Mark("App.ctor.end");
     }
 
     // —— 按钮悬停 / 按下底色（全应用统一管理入口） ——
@@ -164,9 +172,12 @@ public partial class App : Application
 
         // 后续实例被重定向过来的激活在主实例里继续处理（例如再双击另一个文件）。
         _mainInstance.Activated += OnInstanceActivated;
+        StartupTrace.Mark("OnLaunched.begin");
 
         // 先按用户设置的主题刷新按钮悬停底色：必须在任何按钮渲染前写入，保证首屏悬停即可见。
-        // 设置在窗口显示后才从磁盘加载，此处读 Current（未加载即默认值，与首屏主题一致）。
+        // 设置在创建主窗口前先从磁盘加载，首帧即用真实主题与缩略图尺寸，避免默认主题先渲染再二次换肤。
+        await Services.GetRequiredService<ISettingsService>().LoadAsync();
+        StartupTrace.Mark("App.settings-preloaded");
         var theme = Services.GetRequiredService<ISettingsService>().Current.Theme;
         ApplyButtonHoverBrushes(theme == AppTheme.Dark);
 
@@ -185,7 +196,9 @@ public partial class App : Application
             return;
         }
 
+        StartupTrace.Mark("OnLaunched.show-main-window.begin");
         await ShowMainWindowAsync();
+        StartupTrace.Mark("OnLaunched.show-main-window.end");
 
         // 处理本次启动的激活参数：双击关联文件时为文件激活，直接打开该文件。
         HandleActivation(activation);
@@ -200,6 +213,7 @@ public partial class App : Application
         }
 
         _window = Services.GetRequiredService<MainWindow>();
+        StartupTrace.Mark("MainWindow.resolved");
 
         // 同一同步块内立即登记：主窗口的启动遮罩此时已装配，而外壳装配（InitializeAsync）
         // 仍在异步推进，登记必然早于它的任何续体，杜绝「外壳先就绪导致遮罩提前淡出」的竞态。
@@ -213,6 +227,7 @@ public partial class App : Application
         }
 
         _window.Activate();
+        StartupTrace.Mark("MainWindow.activate");
 
         if (_hasPendingFileActivation)
         {
@@ -544,6 +559,8 @@ public partial class App : Application
 
         services.AddSingleton<GalleryPage>();
         services.AddSingleton<SettingsPage>();
+        services.AddSingleton<Func<SettingsPage>>(sp => () => sp.GetRequiredService<SettingsPage>());
+        services.AddSingleton<Func<ShortPage>>(sp => () => sp.GetRequiredService<ShortPage>());
         services.AddSingleton<ImageViewerPage>();
         services.AddTransient<ImageViewerWindow>();
         services.AddSingleton<SlideShowPage>();

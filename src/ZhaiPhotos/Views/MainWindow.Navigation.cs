@@ -30,6 +30,49 @@ public sealed partial class MainWindow
 
     private NavigationTarget _currentTarget = NavigationTarget.AllPhotos;
 
+    /// <summary>导航事件是否已可处理：首屏统一加载开始前为 false，避免构造期选中项触发重复加载。</summary>
+    private bool _isNavigationReady;
+
+    /// <summary>准备启动默认的收藏夹导航外观与选中态，不触发图库查询。</summary>
+    /// <remarks>选中 NavigationViewItem 可能触发 SelectionChanged；初始化就绪前的该事件一律忽略，
+    ///          首屏实际筛选与加载由 <see cref="LoadInitialGalleryAsync"/> 单一入口负责。</remarks>
+    private void PrepareInitialFavoritesNavigation()
+    {
+        _isNavigationReady = false;
+        _currentTarget = NavigationTarget.Favorites;
+        NotifyTargetChanged();
+        ApplyCurrentPage(NavigationTarget.Favorites);
+        OnPropertyChanged(nameof(SearchPlaceholder));
+
+        // 按 Tag 定位，避免依赖菜单项排列顺序。
+        NavigationViewControl.SelectedItem =
+            FindNavItem(NavigationViewControl.MenuItems, "Favorites") ?? NavigationViewControl.MenuItems[0];
+        ExpandFavoriteGroups();
+    }
+
+    /// <summary>启动首屏统一入口：确定收藏夹筛选并等待首屏第一页加载完成。</summary>
+    /// <remarks>与 <see cref="PrepareInitialFavoritesNavigation"/> 分离：带文件激活时本方法延后到媒体打开完毕再执行，
+    ///          期间导航事件保持忽略，避免后台首屏加载与媒体打开抢线程。</remarks>
+    private async Task LoadInitialGalleryAsync()
+    {
+        try
+        {
+            _isNavigationReady = true;
+            _currentTarget = NavigationTarget.Favorites;
+            NotifyTargetChanged();
+            ApplyCurrentPage(NavigationTarget.Favorites);
+
+            // 旧收藏迁移在后台执行：收藏首屏查询前等待完成，避免读到迁移前的空收藏。
+            await App.LegacyFavoritesMigrationTask;
+            await _gallery.ApplyNavigationFilterAsync(null, onlyFavorites: true);
+        }
+        finally
+        {
+            _isInitialGallerySettled = true;
+            TryStartPostStartupMaintenance();
+        }
+    }
+
     /// <summary>当前按分类过滤的主键；刷新分类完成后据此重放过滤，非分类过滤上下文为 null。</summary>
     private long? _activeCategoryFilter;
 
@@ -177,6 +220,11 @@ public sealed partial class MainWindow
         NavigationView sender,
         NavigationViewSelectionChangedEventArgs args)
     {
+        if (!_isNavigationReady)
+        {
+            return;
+        }
+
         if (args.SelectedItem is not NavigationViewItem { Tag: string tag })
         {
             return;
@@ -252,7 +300,7 @@ public sealed partial class MainWindow
                 break;
 
             case NavigationTarget.Settings:
-                _ = _settingsPage.InitializeAsync();
+                _ = GetSettingsPage().InitializeAsync();
                 break;
         }
     }
@@ -429,11 +477,11 @@ public sealed partial class MainWindow
         switch (target)
         {
             case NavigationTarget.Settings:
-                ShowPage(_settingsPage);
+                ShowPage(GetSettingsPage());
                 break;
 
             case NavigationTarget.Videos:
-                ShowPage(_shortPage);
+                ShowPage(GetShortPage());
                 break;
 
             case NavigationTarget.Favorites:

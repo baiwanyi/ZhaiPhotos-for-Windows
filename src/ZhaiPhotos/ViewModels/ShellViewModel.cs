@@ -12,6 +12,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.ViewModels;
 
@@ -71,7 +72,9 @@ public sealed partial class ShellViewModel : ObservableObject, IDisposable
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         await _settings.LoadAsync(cancellationToken);
+        StartupTrace.Mark("Shell.settings-read");
         ApplySettings(_settings.Current);
+        StartupTrace.Mark("Shell.settings-applied");
     }
 
     /// <summary>统一应用设置到本地状态并广播变更。</summary>

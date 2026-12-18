@@ -366,11 +366,20 @@ public sealed partial class SettingsViewModel : ObservableObject
     /// <summary>当前设置快照。</summary>
     public AppSettings Settings => _settings.Current;
 
-    /// <summary>加载扫描源列表。</summary>
+    /// <summary>加载设置页所需的扫描源、身份状态与活跃会话（进入设置页时使用）。</summary>
     [RelayCommand]
     public async Task LoadAsync()
     {
+        await LoadFoldersAsync();
+        await RefreshIdentityStatusAsync();
+        await RefreshActiveSessionsAsync();
+    }
+
+    /// <summary>加载扫描源列表并回填设置页与左栏使用的集合。</summary>
+    public async Task LoadFoldersAsync()
+    {
         var folders = await _libraryFolders.GetAllAsync();
+        StartupTrace.Mark("Settings.folders-queried", $"{folders.Count} 个");
 
         // GetAllAsync 内部使用 ConfigureAwait(false)，切回 UI 线程后再改绑定集合。
         await _dispatcherQueue.EnqueueAsync(() =>
@@ -385,17 +394,25 @@ public sealed partial class SettingsViewModel : ObservableObject
             FolderCountText = Folders.Count == 0
                 ? "尚未添加文件夹"
                 : $"共 {Folders.Count} 个文件夹";
+            StartupTrace.Mark("Settings.folders-applied");
         });
-
-        RefreshIdentityStatus();
-
-        // 活跃会话随设置页加载刷新一次：MainWindow 可能在页面打开前已自动恢复共享。
-        await _dispatcherQueue.EnqueueAsync(RefreshActiveSessions);
     }
 
-    /// <summary>刷新稀疏包注册状态：注册脚本执行后无需重启应用即可看到最新状态。</summary>
-    /// <remarks>查询需遍历当前用户已安装的包，故只在进入设置页时调用一次，不由界面绑定直接触发。</remarks>
-    public void RefreshIdentityStatus() => IdentityStatusText = IdentityPackageService.GetStatusText();
+    /// <summary>异步刷新稀疏包注册状态：包枚举放到线程池，结果回 UI 线程更新文案。</summary>
+    public async Task RefreshIdentityStatusAsync()
+    {
+        var statusText = await Task.Run(IdentityPackageService.GetStatusText).ConfigureAwait(false);
+
+        await _dispatcherQueue.EnqueueAsync(() =>
+        {
+            IdentityStatusText = statusText;
+            StartupTrace.Mark("Settings.identity-applied");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>刷新活跃会话列表（切回 UI 线程驱动绑定集合）。</summary>
+    public async Task RefreshActiveSessionsAsync() =>
+        await _dispatcherQueue.EnqueueAsync(RefreshActiveSessions).ConfigureAwait(false);
 
     /// <summary>打开系统「默认应用」设置页。</summary>
     /// <remarks>
@@ -405,10 +422,11 @@ public sealed partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     public async Task OpenDefaultAppsAsync()
     {
-        // 顺带刷新：用户可能在系统设置里改过默认应用，回到本页时状态即为最新。
-        RefreshIdentityStatus();
-
+        // 顺带刷新：用户可能在系统设置里改过默认应用，回到应用时状态即为最新。
+        // 查询异步化后不阻塞打开系统设置页。
+        var refreshTask = RefreshIdentityStatusAsync();
         await IdentityPackageService.OpenDefaultAppsSettingsAsync();
+        await refreshTask;
     }
 
     /// <summary>用系统默认程序打开随产物分发的第三方许可声明。</summary>

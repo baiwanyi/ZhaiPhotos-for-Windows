@@ -23,6 +23,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ZhaiPhotos.Controls;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.ViewModels;
 
@@ -31,6 +32,9 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 {
     /// <summary>升级加载的容差：目标边长须比已加载边长大出该比例才重新解码。</summary>
     private const double UpgradeTolerance = 1.12;
+
+    /// <summary>首个缩略图上屏的计时标记只记一次。</summary>
+    private static int _firstThumbnailTraced;
 
     /// <summary>显示尺寸容差（逻辑像素）：布局抖动在该幅度内视为不变。</summary>
     private const double DisplaySizeTolerance = 1.0;
@@ -254,7 +258,8 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
     /// <param name="width">像素宽度（已计入 EXIF 方向与视频旋转）。</param>
     /// <param name="height">像素高度（已计入 EXIF 方向与视频旋转）。</param>
     /// <remarks>须同时通知 AspectRatio 与 DimensionText：预取是异步到达的，若只通知前者，
-    /// 已绑定分辨率的界面（右键菜单读取时虽为主动取值，但任何 XAML 绑定都依赖此通知）不会刷新。</remarks>
+    /// 已绑定分辨率的界面（右键菜单读取时虽为主动取值，但任何 XAML 绑定都依赖此通知）不会刷新。
+    /// 同时原位更新条目宽高，后续收藏/重命名等整条回写也携带这份准确尺寸。</remarks>
     public void SetDimensions(int width, int height)
     {
         if (_probeWidth == width && _probeHeight == height)
@@ -264,6 +269,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
         _probeWidth = width;
         _probeHeight = height;
+        Item = Item with { Width = width, Height = height };
         NotifyAspectRatioChanged();
         OnPropertyChanged(nameof(DimensionText));
         OnPropertyChanged(nameof(VideoBadgeText));
@@ -316,6 +322,11 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         }
 
         ThumbnailState = ThumbnailLoadState.Loaded;
+
+        if (Interlocked.Exchange(ref _firstThumbnailTraced, 1) == 0)
+        {
+            StartupTrace.Mark("thumbnail.first");
+        }
 
         // 首帧布局尚未回写显示尺寸，到位后由此补一次升级加载；
         // 当前尺寸是否已满足由 EnsureThumbnailAsync 统一判断。

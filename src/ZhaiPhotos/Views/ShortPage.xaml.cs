@@ -39,7 +39,7 @@ public sealed partial class ShortPage : Page, IDisposable
 
         InitializeComponent();
 
-        // MediaPlayer 不在构造期创建：本页作为单例在应用启动时即被解析，
+        // MediaPlayer 不在构造期创建：本页由主窗口按需解析为单例，首次进入片段页时，
         // 此时 XAML 资源与页面尚未加载完成，过早创建 WinRT 播放器会导致 STATUS_STOWED_EXCEPTION(0xc000027b) 崩溃。
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
