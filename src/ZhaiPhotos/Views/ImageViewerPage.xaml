@@ -36,6 +36,12 @@
             Visibility="Collapsed"/>
 
         <!--
+            视口容器：无 RenderTransform，铺满整窗；是指针坐标与视口尺寸的参照。
+            图像交互层与失败提示都放在其中，视口即整窗，指针几何不受任何固定行影响。
+        -->
+        <Grid x:Name="ViewportGrid">
+
+        <!--
             图像交互层：接收滚轮/拖动/双击等指针输入。
             RenderTransformOrigin 使旋转与缩放绕视口中心；TransformGroup 中平移声明在最前，
             经 origin 包装后平移保持屏幕空间语义，zoom-to-cursor 与拖动的坐标公式依赖该顺序。
@@ -123,6 +129,7 @@
                 TextTrimming="CharacterEllipsis"
                 TextWrapping="Wrap"/>
         </StackPanel>
+        </Grid>
 
         <!--
             底部浮动工具栏：深色半透明底在深浅主题下均成立，文字固定白色。
@@ -189,13 +196,15 @@
                     Background="#26FFFFFF"/>
 
                 <Button
-                    Command="{Binding ZoomOutCommand}"
+                    Click="OnZoomOutClick"
+                    IsEnabled="{Binding CanZoomOut}"
                     Style="{StaticResource ViewerToolButtonStyle}"
                     ToolTipService.ToolTip="缩小">
                     <SymbolIcon Symbol="ZoomOut"/>
                 </Button>
                 <Button
-                    Command="{Binding ZoomInCommand}"
+                    Click="OnZoomInClick"
+                    IsEnabled="{Binding CanZoomIn}"
                     Style="{StaticResource ViewerToolButtonStyle}"
                     ToolTipService.ToolTip="放大">
                     <SymbolIcon Symbol="ZoomIn"/>
@@ -260,7 +269,7 @@
                     Background="#26FFFFFF"/>
 
                 <Button
-                    Command="{Binding ResetZoomCommand}"
+                    Click="OnResetZoomClick"
                     Style="{StaticResource ViewerToolButtonStyle}"
                     ToolTipService.ToolTip="适应窗口">
                     <FontIcon Glyph="&#xE9A6;"/>

@@ -37,7 +37,7 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     private const double MaxZoom = 8.0;
 
     /// <summary>单次缩放步进系数；页面滚轮缩放亦复用该值。</summary>
-    public const double ZoomStep = 1.25;
+    public const double ZoomStep = 1.15;
 
     private readonly IImageMetadataReader _metadataReader;
     private readonly IImageEditService _editService;
@@ -332,6 +332,10 @@ public sealed partial class ImageViewerViewModel : ObservableObject
     /// <summary>把当前上下文移交幻灯片放映：外壳收到事件后关闭查看器并打开放映窗口。</summary>
     [RelayCommand(CanExecute = nameof(HasMultipleItems))]
     public void HandoffSlideShow() => SlideShowHandoffRequested?.Invoke(this, EventArgs.Empty);
+
+    /// <summary>把缩放比例钳制到上下限，供页面动画预计算目标值。</summary>
+    /// <param name="value">待钳制的缩放比例。</param>
+    public static double ClampZoom(double value) => Math.Clamp(value, MinZoom, MaxZoom);
 
     /// <summary>设置缩放比例（内部钳制上下限），供页面滚轮/双击等交互调用。</summary>
     /// <param name="value">目标缩放比例。</param>

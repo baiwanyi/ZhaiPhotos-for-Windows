@@ -6,15 +6,16 @@
  *      工具栏的放映按钮为移交入口，点击后由外壳接管放映（本页不持有放映状态）。
  * 复用约定：视图模型由依赖注入提供，页面不持有图片数据，全部通过绑定获取；
  *          页面由独立查看器窗口（ImageViewerWindow）承载，关闭统一经 Owner.Close() 收口，
- *          Closed 摘除内容后 Unloaded 负责清理。
+ *          Closed 摘除内容后 Unloaded 负责清理；
+ *          全屏/窗口两种形态共用本页同一套组件；全屏态无边框用 Esc 关闭，窗口态由系统标题栏按钮接管。
  * 关键约束：动画目标直接取元素对象而非 TargetName（namescope 解析失败即静默无动画），
  *          入场动画每轮前必须复位起始值（FillBehavior 默认 HoldEnd 会保留上一轮终值）；
- *          TransformGroup 声明顺序必须为 Translate→Rotate→Scale，平移才是屏幕空间语义；
- *          指针坐标一律以无变换的 RootLayer 为参照、平移范围由解析式算出——变换挂在元素自身时，
+ *          TransformGroup 声明顺序必须为 Translate→Rotate→Scale，平移位于缩放之前，屏幕位移需除以缩放比；
+ *          指针坐标一律以无变换的视口容器 ViewportGrid 为参照、平移范围由解析式算出——变换挂在元素自身时，
  *          相对该元素取坐标或求包围盒都描述不了它自身的变换（钳制会退化为恒定归零）；
- *          缩放锚点公式须计入 RenderTransformOrigin(0.5,0.5) 的视口中心项，否则缩放会逐次漂移；
- *          平移必须在每次缩放/旋转后经 ClampPan 钳制，防止图像被拖出视口；
- *          工具栏淡出计时在指针悬停于工具栏上时必须暂停，否则无法点击栏内按钮。
+ *          缩放统一以视口中心为锚点，公式须计入 RenderTransformOrigin(0.5,0.5) 的视口中心项；
+ *          缩放动画按对数弹簧积分，连滚改目标时保留速度，平移每帧按锚点重算并严格钳制边界；
+ *          工具栏淡出计时在指针悬停于工具栏上时必须暂停，否则无法点击栏内按钮；
  */
 
 using System;
@@ -89,6 +90,15 @@ public sealed partial class ImageViewerPage : Page
     /// <summary>关闭淡出动画实例；HoldEnd 会把根层 Opacity 钉在 0，下次打开前必须 Stop。</summary>
     private Storyboard? _closeStoryboard;
 
+    /// <summary>缩放弹簧的目标缩放、起点缩放、锚点与起始平移；弹簧本体按对数缩放积分。</summary>
+    private double _zoomAnimFrom;
+    private double _zoomAnimTo;
+    private Point _zoomAnimAnchor;
+    private ViewportPan _zoomAnimStartPan = new(0, 0);
+    private ViewportSpringState _zoomSpring = ViewportSpring.Start(0);
+    private DateTimeOffset _zoomAnimLastUtc;
+    private bool _isZoomAnimating;
+
     /// <summary>初始化图片查看器页。</summary>
     /// <param name="viewModel">查看器视图模型，由依赖注入提供。</param>
     public ImageViewerPage(ImageViewerViewModel viewModel)
@@ -136,6 +146,7 @@ public sealed partial class ImageViewerPage : Page
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        StopZoomAnimation();
         _toolbarHideTimer.Stop();
     }
 
@@ -153,6 +164,7 @@ public sealed partial class ImageViewerPage : Page
         }
 
         _isClosing = true;
+        StopZoomAnimation();
         _toolbarHideTimer.Stop();
 
         // 不设 From：从当前透明度/缩放开始。HoldEnd 会在播完后把根层 Opacity 钉在 0、
@@ -184,6 +196,7 @@ public sealed partial class ImageViewerPage : Page
         // HoldEnd 生效时本地赋值无效，必须先 Stop 旧 storyboard 清除其钉住效果。
         _closeStoryboard?.Stop();
         _closeStoryboard = null;
+        StopZoomAnimation();
         _isClosing = false;
         RootLayer.Opacity = 1;
 
@@ -224,6 +237,9 @@ public sealed partial class ImageViewerPage : Page
         switch (e.PropertyName)
         {
             case nameof(ViewModel.Zoom):
+                ClampPan();
+                break;
+
             case nameof(ViewModel.RotationDegrees):
                 ClampPan();
                 break;
@@ -248,6 +264,9 @@ public sealed partial class ImageViewerPage : Page
                 break;
 
             case nameof(ViewModel.CurrentItem):
+                // 切图会重置缩放几何，未结束的动画帧不得再回写上一张的平移。
+                StopZoomAnimation();
+
                 if (ViewModel.ViewerInitialZoom == ViewerInitialZoom.ActualSize)
                 {
                     // 切图瞬间用元数据宽高预应用实际大小（全图尚未解码），消除「先适应窗口再放大」的跳变。
@@ -262,6 +281,7 @@ public sealed partial class ImageViewerPage : Page
                 break;
 
             case nameof(ViewModel.ViewerInitialZoom):
+                StopZoomAnimation();
                 ApplyInitialZoomForSettingChange();
                 break;
         }
@@ -338,6 +358,9 @@ public sealed partial class ImageViewerPage : Page
             return;
         }
 
+        // 拖拽与缩放动画共用 PanTransform：按下即冻结动画，避免逐帧回写覆盖拖动位移。
+        StopZoomAnimation();
+
         _isPointerPressed = true;
         _isDragging = false;
         _pressPoint = GetScreenPoint(e);
@@ -378,8 +401,10 @@ public sealed partial class ImageViewerPage : Page
 
         // 「基准 + 总位移」而非逐帧累加：累加会把参照系自身的位移重复计入；
         // 到边界后继续累加还会让回拖先抵消掉超出的部分（表现为拖不动）。
-        var desiredX = _dragStartPanX + (point.X - _dragStartPoint.X);
-        var desiredY = _dragStartPanY + (point.Y - _dragStartPoint.Y);
+        // PanTransform 位于缩放之前，屏幕位移等于 pan×zoom；拖拽按缩放比换算才能与指针 1:1 跟随。
+        var dragZoom = ViewModel.Zoom;
+        var desiredX = _dragStartPanX + (point.X - _dragStartPoint.X) / dragZoom;
+        var desiredY = _dragStartPanY + (point.Y - _dragStartPoint.Y) / dragZoom;
 
         PanTransform.X = desiredX;
         PanTransform.Y = desiredY;
@@ -447,7 +472,9 @@ public sealed partial class ImageViewerPage : Page
                     ? ImageViewerViewModel.ZoomStep
                     : 1 / ImageViewerViewModel.ZoomStep;
 
-                ZoomAt(ViewModel.Zoom * factor, GetScreenPoint(e));
+                // 连滚时以动画目标为基准累乘，保证连续滚动的每一格都生效。
+                var baseZoom = _isZoomAnimating ? _zoomAnimTo : ViewModel.Zoom;
+                ZoomAt(baseZoom * factor, GetViewportCenter());
             }
         }
 
@@ -479,31 +506,97 @@ public sealed partial class ImageViewerPage : Page
             : ViewModel.GoPreviousCommand.ExecuteAsync(null);
     }
 
-    /// <summary>按目标缩放比缩放，并保持锚点处的图像点不动；滚轮与双击共用。</summary>
+    /// <summary>按目标缩放比启动或重定目标缩放弹簧，保持锚点处的图像点不动。</summary>
     /// <param name="targetZoom">目标缩放比。</param>
-    /// <param name="anchor">锚点（屏幕空间坐标）。</param>
+    /// <param name="anchor">锚点（屏幕空间坐标）；本页统一传视口中心。</param>
     /// <remarks>
-    /// 必须计入 RenderTransformOrigin(0.5,0.5) 的视口中心项：屏幕坐标满足
-    /// S = z·(p − c) + c + T（c 为视口中心），令新 z'、T' 保持同一图像点 p 的屏幕位置不变，
-    /// 解得 T' = k·T + (1 − k)·(S − c)，k = z'/z；略去 (1 − k)·c 会让缩放逐次漂移。
-    /// 平移为屏幕空间语义（TransformGroup 中 Translate 声明在最前），故锚点取屏幕空间坐标。
+    /// 对数缩放弹簧让缩放感知保持乘性一致，细小滚轮增量与大幅双击缩放手感统一；
+    /// 连滚只改目标并保留速度，快速连续滚动会顺滑滑行。每次重定目标都把锚点基准重置为当前可见状态，
+    /// 避免动画中途改目标时按旧基准回跳。
     /// </remarks>
     private void ZoomAt(double targetZoom, Point anchor)
     {
-        var oldZoom = ViewModel.Zoom;
-        var current = new ViewportPan(PanTransform.X, PanTransform.Y);
+        var target = ImageViewerViewModel.ClampZoom(targetZoom);
+
+        if (Math.Abs(target - ViewModel.Zoom) < 0.0001 && !_isZoomAnimating)
+        {
+            return;
+        }
+
+        _zoomAnimFrom = ViewModel.Zoom;
+        _zoomAnimTo = target;
+        _zoomAnimAnchor = anchor;
+        _zoomAnimStartPan = new ViewportPan(PanTransform.X, PanTransform.Y);
+        _zoomSpring = new ViewportSpringState(Math.Log(ViewModel.Zoom), _zoomSpring.Velocity);
+
+        if (!_isZoomAnimating)
+        {
+            _zoomAnimLastUtc = DateTimeOffset.UtcNow;
+            _isZoomAnimating = true;
+            CompositionTarget.Rendering += OnZoomAnimRendering;
+        }
+    }
+
+    /// <summary>缩放弹簧帧：按对数目标推进弹簧，逐帧重算锚点平移并严格钳制边界。</summary>
+    /// <remarks>
+    /// 缩放文本、按钮可用态与画面共用 ViewModel.Zoom；平移每帧由动画起点基准和当前缩放重算，
+    /// 不做逐帧累加。弹簧到达目标后精确落到目标值再摘除 Rendering 回调，空闲时不占帧。
+    /// </remarks>
+    private void OnZoomAnimRendering(object? sender, object e)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var deltaSeconds = (now - _zoomAnimLastUtc).TotalSeconds;
+        _zoomAnimLastUtc = now;
+
+        var targetLog = Math.Log(_zoomAnimTo);
+        var state = ViewportSpring.Step(_zoomSpring, targetLog, deltaSeconds);
+        var rawZoom = Math.Exp(state.Position);
+        var zoom = ImageViewerViewModel.ClampZoom(rawZoom);
+
+        // 到达缩放上下限时清掉向外速度，避免弹簧在边界外空转。
+        if (Math.Abs(zoom - rawZoom) > 0.0000001)
+        {
+            state = ViewportSpring.Start(Math.Log(zoom));
+        }
+
+        _zoomSpring = state;
+        ViewModel.SetZoom(zoom);
+        ApplyZoomPan(zoom);
+
+        if (ViewportSpring.IsSettled(state, targetLog))
+        {
+            ViewModel.SetZoom(_zoomAnimTo);
+            ApplyZoomPan(_zoomAnimTo);
+            StopZoomAnimation();
+        }
+    }
+
+    /// <summary>按当前动画帧的缩放比重算锚点平移。</summary>
+    private void ApplyZoomPan(double zoom)
+    {
         var viewport = new Size(ImageHost.ActualWidth, ImageHost.ActualHeight);
-
-        ViewModel.SetZoom(targetZoom);
-
-        // 以 SetZoom 钳制后的实际值为准，与缩放比保持一致。
-        var next = ImageViewportMath.ComputeZoomedPan(current, anchor, oldZoom, ViewModel.Zoom, viewport);
-        PanTransform.X = next.X;
-        PanTransform.Y = next.Y;
+        var pan = ImageViewportMath.ComputeZoomedPan(
+            _zoomAnimStartPan, _zoomAnimAnchor, _zoomAnimFrom, zoom, viewport);
+        PanTransform.X = pan.X;
+        PanTransform.Y = pan.Y;
         ClampPan();
     }
 
-    /// <summary>双击在适应窗口与 100% 实际像素之间切换，以双击点为锚。</summary>
+    /// <summary>冻结缩放动画并摘除逐帧回调；拖拽、切图与关闭前调用，避免争抢 PanTransform。</summary>
+    private void StopZoomAnimation()
+    {
+        if (!_isZoomAnimating)
+        {
+            return;
+        }
+
+        CompositionTarget.Rendering -= OnZoomAnimRendering;
+        _isZoomAnimating = false;
+        _zoomAnimTo = ViewModel.Zoom;
+        _zoomSpring = ViewportSpring.Start(Math.Log(ViewModel.Zoom));
+    }
+
+    /// <summary>双击在适应窗口与 100% 实际像素之间切换，以视口中心为锚。</summary>
     private void OnImageHostDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         var contentRect = GetImageContentRect();
@@ -532,9 +625,27 @@ public sealed partial class ImageViewerPage : Page
             targetZoom = actualSizeZoom.Value;
         }
 
-        ZoomAt(targetZoom, e.GetPosition(RootLayer));
+        ZoomAt(targetZoom, GetViewportCenter());
         e.Handled = true;
     }
+
+    /// <summary>工具栏放大：以视口中心为锚点，与滚轮共用弹簧动画。</summary>
+    private void OnZoomInClick(object sender, RoutedEventArgs e)
+    {
+        var baseZoom = _isZoomAnimating ? _zoomAnimTo : ViewModel.Zoom;
+        ZoomAt(baseZoom * ImageViewerViewModel.ZoomStep, GetViewportCenter());
+    }
+
+    /// <summary>工具栏缩小：以视口中心为锚点，与滚轮共用弹簧动画。</summary>
+    private void OnZoomOutClick(object sender, RoutedEventArgs e)
+    {
+        var baseZoom = _isZoomAnimating ? _zoomAnimTo : ViewModel.Zoom;
+        ZoomAt(baseZoom / ImageViewerViewModel.ZoomStep, GetViewportCenter());
+    }
+
+    /// <summary>工具栏适应窗口：以视口中心为锚点回到 100% 视图。</summary>
+    private void OnResetZoomClick(object sender, RoutedEventArgs e) =>
+        ZoomAt(1.0, GetViewportCenter());
 
     /// <summary>缩放首选项变更即时生效：适应窗口立即复位当前图；实际大小立即应用到当前图。</summary>
     private void ApplyInitialZoomForSettingChange()
@@ -683,6 +794,8 @@ public sealed partial class ImageViewerPage : Page
 
         if (contentRect.IsEmpty)
         {
+            PanTransform.X = 0;
+            PanTransform.Y = 0;
             return;
         }
 
@@ -697,14 +810,17 @@ public sealed partial class ImageViewerPage : Page
         PanTransform.Y = next.Y;
     }
 
-    /// <summary>指针在屏幕空间中的位置（页面坐标系）。</summary>
+    /// <summary>视口中心在视口坐标系中的位置；所有缩放均以此点为锚。</summary>
+    private Point GetViewportCenter() => new(ImageHost.ActualWidth / 2, ImageHost.ActualHeight / 2);
+
+    /// <summary>指针在视口坐标系中的位置（视口左上角为原点）。</summary>
     /// <remarks>
-    /// 参照元素必须是**无 RenderTransform 的祖先**：RootLayer 铺满窗口且自身不变换；
-    /// 而相对 ImageHost 取坐标时其结果不含 ImageHost 自身的变换，
-    /// 拖动增量与缩放锚点会因此与真实屏幕位移不一致。
+    /// 参照元素必须是**无 RenderTransform 且与图像视口等宽的祖先**：ViewportGrid 铺满整窗且自身不变换；
+    /// 相对 ImageHost 取坐标时其结果不含 ImageHost 自身的变换，拖动增量与缩放锚点会因此与真实屏幕位移不一致。
+    /// 以 RootLayer 为参照则会把窗口态拖动条的高度计入锚点，与视口中心错位。
     /// </remarks>
     private Point GetScreenPoint(PointerRoutedEventArgs e) =>
-        e.GetCurrentPoint(RootLayer).Position;
+        e.GetCurrentPoint(ViewportGrid).Position;
 
     private static double Distance(Point a, Point b)
     {
