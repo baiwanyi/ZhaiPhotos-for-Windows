@@ -995,6 +995,10 @@ public sealed class WebAccessServerTests
                 IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>([]);
 
+        public Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([]);
+
         public Task<int> CountAsync(MediaKind? kind, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
 

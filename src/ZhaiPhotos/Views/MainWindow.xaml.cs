@@ -134,10 +134,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         // 否则设置页的改动只落盘不应用，重启才生效。
         _settings.SettingsChanged += OnSettingsChanged;
 
-        // 索引进度在窗口层呈现三处：左栏「图库」文案、图库页顶部提示条、任务栏进度。
-        // 订阅的是同一实例的属性通知，状态与文案都取自设置视图模型，见 MainWindow.Indexing.cs。
-        _settings.PropertyChanged += OnIndexingPropertyChanged;
-
         // 快捷键经根网格代码后置处理：在根容器注册 KeyboardAccelerator 会让全窗口
         // 所有 ToolTip 追加速度提示（官方行为且无法关闭），故只能走 KeyDown 分支。
         RootGrid.KeyDown += OnRootGridKeyDown;
@@ -241,9 +237,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             {
                 await _gallery.ReloadCommand.ExecuteAsync(null);
             }
-
-            // 元数据回填常驻续跑（断点续跑）：启动延迟触发，直至待处理条目清零。
-            _settings.StartBackfillResidency();
         }
         catch (Exception ex)
         {

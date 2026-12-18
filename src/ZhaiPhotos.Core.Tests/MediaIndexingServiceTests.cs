@@ -358,6 +358,68 @@ public sealed class MediaIndexingServiceTests : IDisposable
         Assert.Equal(moved, entry.Item.Path);
     }
 
+    [Fact]
+    public async Task ListDirectoryAsync_仅返回当前目录直接媒体文件_不递归子目录()
+    {
+        await CreateFileAsync("a.jpg");
+        await CreateFileAsync("note.txt");
+        Directory.CreateDirectory(Path.Combine(_root, "sub"));
+        await CreateFileAsync(Path.Combine("sub", "b.jpg"));
+
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
+        var files = await service.ListDirectoryAsync(_root);
+
+        var single = Assert.Single(files);
+        Assert.Equal("a.jpg", single.FileName);
+        Assert.Equal(0, single.Id);
+        Assert.Equal(MediaKind.Image, single.Kind);
+    }
+
+    [Fact]
+    public async Task IndexPathsAsync_窗口入库_返回已入库条目且不触碰窗口外文件()
+    {
+        var first = await CreateFileAsync("a.jpg");
+        var second = await CreateFileAsync("b.jpg");
+        await CreateFileAsync("c.jpg");
+
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
+        var result = await service.IndexPathsAsync([first, second]);
+
+        Assert.Equal(2, result.Count);
+        Assert.All(result.Values, item =>
+        {
+            Assert.True(item.Id > 0);
+            Assert.NotNull(item.QuickHash);
+            Assert.Null(item.ContentHash);
+        });
+        Assert.Equal(2, await _mediaItems.CountAsync(null));
+    }
+
+    [Fact]
+    public async Task IndexPathsAsync_已索引文件且未变化_跳过不二次索引()
+    {
+        var path = await CreateFileAsync("a.jpg");
+        var originalTime = File.GetLastWriteTimeUtc(path);
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
+
+        await service.IndexPathsAsync([path]);
+        var first = (await _mediaItems.GetByPathsAsync([path])).Single();
+        Assert.NotNull(first.QuickHash);
+
+        // 构造「大小与修改时间未变、内容已不同」的文件：若二次索引会重读文件并更新采样指纹；
+        // 跳过契约要求保持原指纹不变。
+        await File.WriteAllBytesAsync(path, System.Text.Encoding.UTF8.GetBytes("XXXX"));
+        File.SetLastWriteTimeUtc(path, originalTime);
+        Assert.Equal(originalTime, File.GetLastWriteTimeUtc(path));
+
+        var result = await service.IndexPathsAsync([path]);
+
+        var after = Assert.Single(result).Value;
+        Assert.Equal(first.QuickHash, after.QuickHash);
+        Assert.Equal(first.Id, after.Id);
+        Assert.Equal(first.QuickHash, (await _mediaItems.GetByPathsAsync([path])).Single().QuickHash);
+    }
+
     /// <summary>在扫描目录下创建文件并返回其完整路径。</summary>
     private async Task<string> CreateFileAsync(string relativePath)
     {

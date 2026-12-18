@@ -499,6 +499,7 @@ public partial class App : Application
             AppPaths.DatabasePath,
             connectionString));
         services.AddSingleton<MediaIndexingService>();
+        services.AddSingleton<IFolderLazyIndexService>(sp => sp.GetRequiredService<MediaIndexingService>());
         services.AddSingleton<IMediaMetadataProbe, MediaMetadataProbe>();
         services.AddSingleton<MediaMetadataBackfillService>();
         services.AddSingleton<MediaHashBackfillService>();
@@ -513,9 +514,6 @@ public partial class App : Application
             sp.GetRequiredService<ILibraryFolderRepository>(),
             sp.GetRequiredService<IMediaItemRepository>(),
             sp.GetRequiredService<IFavoriteRepository>(),
-            sp.GetRequiredService<MediaIndexingService>(),
-            sp.GetRequiredService<MediaMetadataBackfillService>(),
-            sp.GetRequiredService<MediaHashBackfillService>(),
             sp.GetRequiredService<ISettingsService>(),
             sp.GetRequiredService<IMusicLibraryService>(),
             sp.GetRequiredService<IThumbnailService>(),

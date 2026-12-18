@@ -113,6 +113,10 @@ public sealed class GalleryViewModelDeleteTests
                 IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>(
                 [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Path, i.FileSize, i.ModifiedUtc, i.ContentHash, i.QuickHash))]);
+
+        public Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([.. Items.Where(i => paths.Contains(i.Path))]);
     }
 
     /// <summary>独立收藏仓储桩：删除链路只查询保留收藏的指纹，默认无收藏。</summary>
@@ -277,6 +281,7 @@ public sealed class GalleryViewModelDeleteTests
             repository,
             new StubFavoriteRepository(),
             new StubFavoriteGroupRepository(),
+            new StubFolderLazyIndexService(),
             thumbnails ?? new StubThumbnailService(),
             recycleBin,
             new InlineDispatcherQueue());

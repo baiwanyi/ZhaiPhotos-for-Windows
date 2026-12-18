@@ -174,6 +174,42 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         OnPropertyChanged(nameof(ContentHash));
     }
 
+    /// <summary>回填懒索引入库后的完整条目（真实主键、指纹与元数据）；保留当前收藏态与已显示缩略图。</summary>
+    /// <param name="indexed">按路径从索引库回查到的条目。</param>
+    public void SetIndexedItem(MediaItem indexed)
+    {
+        ArgumentNullException.ThrowIfNull(indexed);
+
+        // 收藏状态取并集：已入库条目可能因同内容多副本已在收藏表中，当前界面已点的收藏也不得被旧快照回退。
+        // 指纹与宽高同样取并集：收藏操作/显示前探测可能已写入全量指纹与尺寸，不得被无这些字段的旧快照清回 null。
+        var isFavorite = IsFavorite || indexed.IsFavorite;
+        var hadDimensions = Item.Width is > 0 && Item.Height is > 0;
+        var width = indexed.Width ?? Item.Width;
+        var height = indexed.Height ?? Item.Height;
+        Item = indexed with
+        {
+            IsFavorite = isFavorite,
+            ContentHash = indexed.ContentHash ?? Item.ContentHash,
+            QuickHash = indexed.QuickHash ?? Item.QuickHash,
+            Width = width,
+            Height = height
+        };
+
+        if (IsFavorite != isFavorite)
+        {
+            IsFavorite = isFavorite;
+            OnPropertyChanged(nameof(FavoriteGlyph));
+            OnPropertyChanged(nameof(FavoriteBrush));
+        }
+
+        OnPropertyChanged(nameof(ContentHash));
+
+        if (!hadDimensions && width is > 0 && height is > 0)
+        {
+            OnPropertyChanged(nameof(AspectRatio));
+        }
+    }
+
     /// <summary>宽高比；按预取尺寸、索引尺寸、位图尺寸的顺序取值，均缺失时按方图处理。</summary>
     /// <remarks>
     /// 预取尺寸先于位图到位，使布局在缩略图解码完成前就按真实比例排列，

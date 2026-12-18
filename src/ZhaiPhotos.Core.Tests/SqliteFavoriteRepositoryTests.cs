@@ -145,6 +145,29 @@ public sealed class SqliteFavoriteRepositoryTests : IDisposable
     }
 
     [Fact]
+    public async Task QueryAsync_索引行缺宽高时_回退收藏快照尺寸()
+    {
+        await _mediaItems.UpsertBatchAsync([
+            CreateItem("D:\\Lib\\a.jpg", "hash-a") with { Width = 1600, Height = 900 }
+        ]);
+        await _favorites.SetFavoriteAsync(["hash-a"], true);
+
+        using (var connection = new SqliteConnection(_initializer.ConnectionString))
+        {
+            await connection.OpenAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_items SET width = NULL, height = NULL WHERE content_hash = 'hash-a';";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var entry = Assert.Single(await _favorites.QueryAsync(new FavoriteQuery { Take = 10 }));
+
+        Assert.False(entry.IsMissing);
+        Assert.Equal(1600, entry.Item.Width);
+        Assert.Equal(900, entry.Item.Height);
+    }
+
+    [Fact]
     public async Task 缺失收藏_按快照类型参与筛选与排序()
     {
         await _mediaItems.UpsertBatchAsync([

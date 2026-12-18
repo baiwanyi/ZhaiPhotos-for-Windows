@@ -244,13 +244,15 @@
                              绑定都必须 OneWay：x:Bind 默认 OneTime 会停在首帧的 null。
                              FailedTitle / FailedDetail 为缺失态文本（文件名 + 完整路径），恒定的
                              只读属性故用 OneTime（写 OneWay 会因无通知链报 WMC1506）。
-                             AspectRatio 供控件把骨架裁成与图片相同的形状，避免淡入时形状跳变。 -->
+                             等高项的宽高已由布局按条目真实比例算好，骨架填满容器即正确的等高比例占位；
+                             缩略图在后台加载/缓存完成后替换显示。 -->
                         <controls:ThumbnailPresenter
                             AspectRatio="{x:Bind AspectRatio, Mode=OneWay}"
                             FailedDetail="{x:Bind Item.Path, Mode=OneTime}"
                             FailedTitle="{x:Bind FileName, Mode=OneTime}"
                             Source="{x:Bind Thumbnail, Mode=OneWay}"
-                            State="{x:Bind ThumbnailState, Mode=OneWay}"/>
+                            State="{x:Bind ThumbnailState, Mode=OneWay}"
+                            SkeletonFillsContainer="True"/>
 
                         <!-- 本地文件缺失标记：收藏条目关联不到索引行时叠加红色描边与半透明外晕，不拦截交互。 -->
                         <Border
@@ -809,17 +811,6 @@
                 </ItemsRepeater.Layout>
             </ItemsRepeater>
         </ScrollViewer>
-
-        <!-- 整体查询期间的居中指示：此时等高视图整区隐藏，避免「比例未就绪先排成方图、随后重排成等高行」；
-             方形模式不走这里——格子边长固定，与宽高比无关，不存在重排跳变。 -->
-        <ProgressRing
-            Grid.Row="2"
-            Width="32"
-            Height="32"
-            HorizontalAlignment="Center"
-            VerticalAlignment="Center"
-            IsActive="{x:Bind ViewModel.IsQuerying, Mode=OneWay}"
-            Visibility="{x:Bind LoadingVisibility, Mode=OneWay}"/>
 
         <!-- 方形网格视图：GridView 自滚（ItemsWrapGrid 原生虚拟化），外层不包 ScrollViewer。
              GridView 默认是「横向滚动列表」（项垂直流动成列），必须显式翻转：

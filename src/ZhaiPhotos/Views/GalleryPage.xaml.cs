@@ -76,7 +76,6 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
         _shell = shell;
         FavoriteGroups = favoriteGroups;
         ViewModel.JustifiedSelection.SelectionChanged += OnJustifiedSelectionChanged;
-        ViewModel.AspectRatiosApplied += OnAspectRatiosApplied;
         ViewModel.ItemsReplaced += OnItemsReplaced;
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
 
@@ -187,9 +186,8 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
             ApplyPendingJustifiedItems();
         }
 
-        // 可见性是「视图模式 + 是否在整体查询」的组合值，模式变化同样要通知。
+        // 可见性仅随视图模式变化，模式变化时同样要通知。
         OnPropertyChanged(nameof(JustifiedViewVisibility));
-        OnPropertyChanged(nameof(LoadingVisibility));
     }
 
     /// <summary>应用缩略图尺寸变化，刷新方形格子边长与等高虚拟化布局行高。</summary>
@@ -251,7 +249,7 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
         }
     }
 
-    /// <summary>空状态可见性：仅在「非查询中且无内容」时显示；查询中整区隐藏，避免穿帮。</summary>
+    /// <summary>空状态可见性：仅在「非查询中且无内容」时显示；查询中整区隐藏，避免闪空状态。</summary>
     public bool ShowEmptyState => IsEmpty && !ViewModel.IsQuerying;
 
     /// <summary>空状态主文案：区分真空目录与加载失败；加载期整区隐藏，不出现本文案。</summary>
@@ -260,19 +258,13 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
     /// <summary>空状态副文案可见性：仅真空目录显示操作指引；失败的原因提示已在主文案与统计行。</summary>
     public bool ShowEmptySubtitle => ShowEmptyState && !ViewModel.IsLoadFailed;
 
-    /// <summary>等高视图可见性：模式匹配且当前不在整体查询中。</summary>
+    /// <summary>等高视图可见性：仅按显示模式切换，不再等待查询结束；条目级骨架屏随集合出现即显示。</summary>
     /// <remarks>
-    /// 整体查询（切换目录 / 筛选 / 搜索）期间整区隐藏：新集合的宽高比要等索引命中或异步预取才就绪，
-    /// 期间 AspectRatio 兜底为 1.0，等高布局会先按方图排成一屏、比例到达后再重排成等高行，
-    /// 观感上就是「先宫格后等高」。隐藏后直接等到布局定型再一次性呈现。
-    /// 方形视图不参与该判断——它的格子边长固定，与宽高比无关，不存在重排跳变。
+    /// 已索引且带尺寸的条目先显示，其余条目的尺寸在首屏可见后补齐，条目骨架始终按已知真实比例呈现；
+    /// 不另设固定比例的等待占位层，避免用默认比例冒充真实比例。
     /// </remarks>
     public Visibility JustifiedViewVisibility =>
-        IsJustifiedView && !ViewModel.IsQuerying ? Visibility.Visible : Visibility.Collapsed;
-
-    /// <summary>整体查询期间居中加载指示的可见性：仅在等高模式下出现，方形模式由格子骨架自身反馈。</summary>
-    public Visibility LoadingVisibility =>
-        IsJustifiedView && ViewModel.IsQuerying ? Visibility.Visible : Visibility.Collapsed;
+        IsJustifiedView ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -287,9 +279,8 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
             OnPropertyChanged(nameof(EmptyStateTitle));
             OnPropertyChanged(nameof(ShowEmptySubtitle));
 
-            // 查询状态决定等高视图与加载指示的显隐（组合值，不能靠单个属性通知）。
+            // 查询状态决定空状态与回顶时机（组合值，不能靠单个属性通知）。
             OnPropertyChanged(nameof(JustifiedViewVisibility));
-            OnPropertyChanged(nameof(LoadingVisibility));
 
             // 新集合的条目需要当前选择模式的复选框可见性（等高模板由条目属性驱动）。
             SyncJustifiedCheckVisibility();
@@ -380,11 +371,6 @@ public sealed partial class GalleryPage : Page, INotifyPropertyChanged
         // 不 await：虚拟化管线要求该事件同步返回，等待 IO 会阻塞滚动。
         _ = item.EnsureThumbnailAsync(ViewModel.ThumbnailSize);
     }
-
-    /// <summary>宽高比批量写回完成：等高虚拟化布局重建行几何表（行划分可能变化）。</summary>
-    /// <remarks>InvalidateMeasure 不得在布局 pass 内同步调用，TryEnqueue 延到下一消息。</remarks>
-    private void OnAspectRatiosApplied(object? sender, EventArgs e) =>
-        DispatcherQueue.TryEnqueue(() => JustifiedLayoutCore?.InvalidateRows());
 
     /// <summary>在视觉树中深度优先查找指定类型的后代。</summary>
     private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject

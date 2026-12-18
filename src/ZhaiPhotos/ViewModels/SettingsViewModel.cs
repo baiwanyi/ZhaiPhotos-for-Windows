@@ -1,18 +1,12 @@
 /**
  * 设置页视图模型（M2）。
- * 职责：管理媒体库扫描源的增删启停与索引扫描进度（添加成功后自动索引新源），
- *      并在索引完成后发起后台元数据回填，以及主题、幻灯片与图片查看器行为等界面偏好，
+ * 职责：管理媒体库扫描源的增删启停与文件夹操作，以及主题、幻灯片与图片查看器行为等界面偏好，
  *      并收口局域网共享的启停与退出时的即时关闭。
  * 复用约定：设置变更先写入 ISettingsService 持久化，再通知外壳应用；
- *          扫描整体经 Task.Run 交给线程池（枚举器是惰性迭代，留在调用线程会把 UI 卡住），
- *          进度通过 IProgress 回到 UI 线程更新计数与文案；
- *          元数据回填走 MediaMetadataBackfillService，与扫描的进度体系相互独立。
- * 关键约束：扫描期间禁止再次启动扫描，否则两个任务会同时写入同一批路径；
- *          移除扫描源时清理其下的索引条目与缩略图缓存，但收藏按内容指纹独立存在、
- *          其缩略图缓存必须保留（收藏视图以缺失状态展示）；否则会留下僵尸记录与空占 LRU 配额的孤儿条目；
- *          路径来自用户选择，入库前必须经 PathGuard 规范化，保证与索引时的前缀一致；
- *          目录总量在枚举完成前不可知，进度只上报累计值，界面按不确定进度条呈现；
- *          回填结果不影响索引成败，故不纳入扫描的状态流转与错误处理，只作静默后台推进。
+ *          扫描源只保存路径，媒体索引由浏览文件夹时的懒索引按浏览窗口触发，不在此执行扫描；
+ *          移除/重命名扫描源时清理旧路径下的索引条目与缩略图缓存。
+ * 关键约束：移除扫描源时收藏按内容指纹独立存在、其缩略图缓存必须保留（收藏视图以缺失状态展示）；
+ *          路径来自用户选择，入库前必须经 PathGuard 规范化，保证与索引时的前缀一致。
  */
 
 using System.Collections.ObjectModel;
@@ -39,9 +33,6 @@ public sealed partial class SettingsViewModel : ObservableObject
     private readonly ILibraryFolderRepository _libraryFolders;
     private readonly IMediaItemRepository _mediaItems;
     private readonly IFavoriteRepository _favorites;
-    private readonly MediaIndexingService _indexingService;
-    private readonly MediaMetadataBackfillService _metadataBackfill;
-    private readonly MediaHashBackfillService _hashBackfill;
     private readonly ISettingsService _settings;
     private readonly IMusicLibraryService _musicLibrary;
     private readonly IThumbnailService _thumbnails;
@@ -50,33 +41,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     private WebAccessServer? _webServer;
 
     [ObservableProperty]
-    private bool _isIndexing;
-
-    [ObservableProperty]
     private string _statusText = "就绪";
-
-    [ObservableProperty]
-    private int _indexedCount;
-
-    /// <summary>索引进度百分比（0–100）；以该扫描源已索引条目数估算总量。</summary>
-    [ObservableProperty]
-    private double _indexProgress;
-
-    /// <summary>首次索引（库中无该目录条目）时总量未知，进度条以不确定模式显示。</summary>
-    [ObservableProperty]
-    private bool _isIndexProgressIndeterminate;
-
-    /// <summary>回填是否已在运行（互锁标志，1 表示在跑）。</summary>
-    private int _backfillRunning;
-
-    /// <summary>常驻续跑循环是否已启动（进程内一份即可，重复启动会空转多份循环）。</summary>
-    private int _residencyStarted;
-
-    /// <summary>常驻续跑的首轮启动延迟：避开应用首屏的缩略图解码与磁盘缓存扫描的 IO 竞争。</summary>
-    private static readonly TimeSpan BackfillStartupDelay = TimeSpan.FromSeconds(8);
-
-    /// <summary>常驻续跑的轮间间隔：一轮 25 批跑完后给前台留出无争抢窗口再推进下一轮。</summary>
-    private static readonly TimeSpan BackfillResidencyInterval = TimeSpan.FromMinutes(1);
 
     [ObservableProperty]
     private string _webStatusText = "未启用";
@@ -142,17 +107,10 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty]
     private string _folderCountText = "尚未添加文件夹";
 
-    /// <summary>最近一次索引完成时间的展示文本；承载「刷新库」行的默认副标题。</summary>
-    [ObservableProperty]
-    private string _lastIndexText = "尚未索引";
-
     public SettingsViewModel(
         ILibraryFolderRepository libraryFolders,
         IMediaItemRepository mediaItems,
         IFavoriteRepository favorites,
-        MediaIndexingService indexingService,
-        MediaMetadataBackfillService metadataBackfill,
-        MediaHashBackfillService hashBackfill,
         ISettingsService settings,
         IMusicLibraryService musicLibrary,
         IThumbnailService thumbnails,
@@ -162,9 +120,6 @@ public sealed partial class SettingsViewModel : ObservableObject
         ArgumentNullException.ThrowIfNull(libraryFolders);
         ArgumentNullException.ThrowIfNull(mediaItems);
         ArgumentNullException.ThrowIfNull(favorites);
-        ArgumentNullException.ThrowIfNull(indexingService);
-        ArgumentNullException.ThrowIfNull(metadataBackfill);
-        ArgumentNullException.ThrowIfNull(hashBackfill);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(musicLibrary);
         ArgumentNullException.ThrowIfNull(thumbnails);
@@ -172,24 +127,11 @@ public sealed partial class SettingsViewModel : ObservableObject
         _libraryFolders = libraryFolders;
         _mediaItems = mediaItems;
         _favorites = favorites;
-        _indexingService = indexingService;
-        _metadataBackfill = metadataBackfill;
-        _hashBackfill = hashBackfill;
         _settings = settings;
         _musicLibrary = musicLibrary;
         _thumbnails = thumbnails;
         _webServerFactory = webServerFactory;
         _dispatcherQueue = dispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
-
-        // 「刷新库」行副标题是三个来源属性的计算值：任一变化都联动通知（不依赖生成器回调，
-        // 规避 partial hook 签名与源生成器版本的耦合）。
-        PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is nameof(IsIndexing) or nameof(StatusText) or nameof(LastIndexText))
-            {
-                OnPropertyChanged(nameof(IndexLineText));
-            }
-        };
     }
 
     /// <summary>扫描源集合。</summary>
@@ -197,9 +139,6 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     /// <summary>音乐库目录集合；与图库扫描源相互独立，只服务短片页的背景音乐。</summary>
     public ObservableCollection<MusicFolderRow> MusicFolders { get; } = [];
-
-    /// <summary>「刷新库」行副标题：索引进行中跟随进度文字，默认显示上次索引时间。</summary>
-    public string IndexLineText => IsIndexing ? StatusText : LastIndexText;
 
     /// <summary>当前主题。</summary>
     public AppTheme Theme
@@ -446,7 +385,6 @@ public sealed partial class SettingsViewModel : ObservableObject
             FolderCountText = Folders.Count == 0
                 ? "尚未添加文件夹"
                 : $"共 {Folders.Count} 个文件夹";
-            RefreshLastIndexText();
         });
 
         RefreshIdentityStatus();
@@ -591,7 +529,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         await LoadMusicFoldersAsync();
     }
 
-    /// <summary>添加扫描源，成功后立即索引新添加的文件夹，让新增媒体尽快可用。</summary>
+    /// <summary>添加扫描源；仅保存路径并刷新左栏，不执行索引，浏览文件夹时按需懒索引。</summary>
     /// <param name="path">目录路径。</param>
     [RelayCommand]
     public async Task AddFolderAsync(string? path)
@@ -618,67 +556,9 @@ public sealed partial class SettingsViewModel : ObservableObject
         var added = Folders.FirstOrDefault(
             f => string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase));
 
-        if (added is null)
+        if (added is not null)
         {
-            return;
-        }
-
-        // 已有全量索引在跑时不叠加单源扫描，避免两个任务并发写同一批路径；
-        // 新增文件夹可稍后用「立即索引」补扫。
-        if (IsIndexing)
-        {
-            StatusText = "已有索引任务进行中，新增文件夹可稍后用「立即索引」扫描。";
-            return;
-        }
-
-        IsIndexing = true;
-
-        try
-        {
-            await ScanFolderAsync(added);
-            StatusText = $"已添加并完成索引：{added.DisplayName}";
-            StartMetadataBackfillAsync();
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException
-                                      or UnauthorizedAccessException)
-        {
-            StatusText = "索引中断，请检查目录权限后重试";
-        }
-        finally
-        {
-            IsIndexing = false;
-            NotifyIndexingStateChanged();
-        }
-    }
-
-    /// <summary>重建单个扫描源目录的索引：只扫描该目录，不触发其它扫描源。</summary>
-    /// <param name="row">目标扫描源。</param>
-    [RelayCommand(CanExecute = nameof(CanStartIndexing))]
-    public async Task ReindexFolderAsync(LibraryFolderRow? row)
-    {
-        if (row is null || IsIndexing)
-        {
-            return;
-        }
-
-        IsIndexing = true;
-        NotifyIndexingStateChanged();
-
-        try
-        {
-            await ScanFolderAsync(row);
-            StatusText = $"已重建索引：{row.DisplayName}";
-            StartMetadataBackfillAsync();
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException
-                                      or UnauthorizedAccessException)
-        {
-            StatusText = "索引中断，请检查目录权限后重试";
-        }
-        finally
-        {
-            IsIndexing = false;
-            NotifyIndexingStateChanged();
+            StatusText = $"已添加文件夹：{added.DisplayName}（浏览时按需索引）";
         }
     }
 
@@ -713,14 +593,14 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
-    /// <summary>重命名扫描源：磁盘目录改名后迁移库记录，清理旧索引条目并按新路径重新扫描。</summary>
+    /// <summary>重命名扫描源：磁盘目录改名后清理旧路径索引记录；新路径由浏览文件夹时按需懒索引。</summary>
     /// <param name="args">目标扫描源与新目录名。</param>
-    [RelayCommand(CanExecute = nameof(CanStartIndexing))]
+    [RelayCommand]
     public async Task RenameFolderAsync((LibraryFolderRow? Row, string? Name) args)
     {
         var (row, newName) = args;
 
-        if (row is null || IsIndexing || string.IsNullOrWhiteSpace(newName))
+        if (row is null || string.IsNullOrWhiteSpace(newName))
         {
             return;
         }
@@ -775,38 +655,18 @@ public sealed partial class SettingsViewModel : ObservableObject
         var renamed = Folders.FirstOrDefault(
             f => string.Equals(f.Path, newPath, StringComparison.OrdinalIgnoreCase));
 
-        if (renamed is null)
+        if (renamed is not null)
         {
-            return;
-        }
-
-        IsIndexing = true;
-        NotifyIndexingStateChanged();
-
-        try
-        {
-            await ScanFolderAsync(renamed);
-            StatusText = $"已重命名并完成索引：{renamed.DisplayName}";
-            StartMetadataBackfillAsync();
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException
-                                      or UnauthorizedAccessException)
-        {
-            StatusText = "重命名完成，但索引中断，请稍后用「立即索引」补扫。";
-        }
-        finally
-        {
-            IsIndexing = false;
-            NotifyIndexingStateChanged();
+            StatusText = $"已重命名：{renamed.DisplayName}（浏览时按需索引）";
         }
     }
 
     /// <summary>删除扫描源文件夹：整个文件夹移入系统回收站，并清理图库索引与扫描源记录。</summary>
     /// <param name="row">目标扫描源。</param>
-    [RelayCommand(CanExecute = nameof(CanStartIndexing))]
+    [RelayCommand]
     public async Task DeleteFolderAsync(LibraryFolderRow? row)
     {
-        if (row is null || IsIndexing)
+        if (row is null)
         {
             return;
         }
@@ -821,179 +681,6 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         var staleCount = await RemoveFolderAsync(row);
         StatusText = $"已删除文件夹（移入回收站），并清理 {staleCount} 条索引。";
-    }
-
-    /// <summary>对单个扫描源执行索引扫描并回写扫描时间；供「立即索引」、自动索引与单目录重建共用。</summary>
-    /// <param name="row">目标扫描源。</param>
-    private async Task ScanFolderAsync(LibraryFolderRow row)
-    {
-        StatusText = $"正在扫描：{row.Folder.Path}";
-        IndexedCount = 0;
-        IndexProgress = 0;
-
-        // 以该目录已索引条目数估算本次总量：重扫时与本次发现集合接近。
-        var estimatedTotal = await _mediaItems.CountByQueryAsync(
-            new MediaQuery { DirectoryPath = row.Folder.Path });
-
-        if (estimatedTotal == 0)
-        {
-            // 首次索引库中尚无该目录条目：在线程池用枚举器快速统计受支持文件数作为分母。
-            // 只做 FileInfo 遍历（不解码、不写库），代价远低于索引本身，换来真实的百分比反馈，
-            // 否则进度只能停在不确定模式，左栏标题后无法追加百分比。
-            var root = PathGuard.NormalizeDirectory(row.Folder.Path);
-            var counter = new InaccessibleDirectoryCounter();
-            estimatedTotal = await Task.Run(() =>
-                FileSystemMediaFileEnumerator.Instance.Enumerate(root, counter).Count());
-        }
-
-        IsIndexProgressIndeterminate = estimatedTotal == 0;
-
-        var progress = new Progress<IndexingProgress>(p =>
-        {
-            IndexedCount = p.ProcessedCount;
-            if (estimatedTotal > 0)
-            {
-                IndexProgress = Math.Min(100.0, (double)p.ProcessedCount / estimatedTotal * 100);
-            }
-
-            StatusText = p.Phase == IndexingPhase.Reconciling
-                ? $"已处理 {p.ProcessedCount} 个文件，正在清理失效条目…"
-                : $"已处理 {p.ProcessedCount} 个文件";
-        });
-
-        // 扫描整体交给线程池：枚举器是惰性迭代，首批写入前的那段枚举原本在调用线程
-        // （即 UI 线程）上同步执行，目录里文件极多时会把消息循环卡住数秒乃至更久，
-        // 表现为界面无响应。进度仍经 Progress 回到 UI 线程更新，界面全程可响应。
-        // 索引期间暂停后台内容指纹回填：两者都需逐文件读盘，同时运行会争抢磁盘让扫描明显变慢。
-        _hashBackfill.Pause();
-
-        try
-        {
-            var report = await Task.Run(() => _indexingService.ScanAsync(row.Folder, progress));
-            IndexProgress = 100;
-            row.UpdateLastScan(report.CompletedUtc);
-            RefreshLastIndexText();
-
-            // 对账误删防护的可观测出口：存在不可访问目录时发现集合不完整，
-            // 服务端已跳过失效条目清理，须明确告知用户（否则「条目没被清掉」会被误判为扫描失灵）。
-            if (report.InaccessibleDirectoryCount > 0)
-            {
-                StatusText = report.InaccessibleDirectoryCount == 1
-                    ? "警告：1 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。"
-                    : $"警告：{report.InaccessibleDirectoryCount} 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。";
-            }
-        }
-        finally
-        {
-            _hashBackfill.Resume();
-        }
-    }
-
-    /// <summary>汇总各扫描源的最近扫描时间，刷新「上次索引」展示文本。</summary>
-    private void RefreshLastIndexText()
-    {
-        var last = Folders
-            .Where(f => f.LastScanUtc.HasValue)
-            .Select(f => f.LastScanUtc!.Value)
-            .DefaultIfEmpty(DateTimeOffset.MinValue)
-            .Max();
-
-        LastIndexText = last == DateTimeOffset.MinValue
-            ? "尚未索引"
-            : $"上次索引：{last.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture)}";
-    }
-
-    /// <summary>索引完成后发起后台元数据回填：为新建或重建的索引条目补上宽高与时长。</summary>
-    /// <remarks>
-    /// 回填与索引刻意解耦：扫描完成时界面已经可用，回填只是让下次打开该文件夹更快，
-    /// 故不参与扫描的状态流转、不向用户暴露进度，失败也无需打断用户当前操作。
-    /// 已在回填时直接返回而不排队：两个回填任务会各自取到同一批待处理条目
-    /// （彼此的更新尚未提交），重复探测同一批文件并在数据库写锁上互相等待，
-    /// 叠加的持续文件 IO 会让前台浏览表现为卡死。
-    /// 落下的条目由常驻续跑循环（若已启动）或下次索引后的回填接手。
-    /// </remarks>
-    private void StartMetadataBackfillAsync()
-    {
-        _ = RunBackfillRoundAsync();
-    }
-
-    /// <summary>发起一轮回填（最多 25 批）；返回本轮处理条数，-1 表示因互锁未执行。</summary>
-    /// <remarks>
-    /// 用互锁标志而非布尔字段做排他：扫描回调、启动流程与常驻循环可能并发进入。
-    /// 扫描触发的调用不关心返回值；常驻循环用它区分「清零」与「本轮被占用」。
-    /// </remarks>
-    private async Task<int> RunBackfillRoundAsync()
-    {
-        if (Interlocked.CompareExchange(ref _backfillRunning, 1, 0) != 0)
-        {
-            return -1;
-        }
-
-        try
-        {
-            return await _metadataBackfill.BackfillAllAsync();
-        }
-        catch (OperationCanceledException)
-        {
-            // 取消属预期行为，未完成的条目会在下一轮继续推进。
-            return -1;
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _backfillRunning, 0);
-        }
-    }
-
-    /// <summary>启动元数据回填的常驻续跑循环（幂等，进程内一份）。</summary>
-    /// <remarks>
-    /// 断点续跑：每轮回填最多推进 25 批（5000 条），存量条目要等「下次索引」才能继续；
-    /// 本循环让余量在应用存续期间按间隔自动推进直至清零。延迟首轮避开启动首屏的
-    /// 缩略图解码与磁盘缓存扫描的 IO 竞争；每批独立提交，应用退出时未完成部分随
-    /// 进程终止，无状态损坏，下次启动自动接续。
-    /// </remarks>
-    public void StartBackfillResidency()
-    {
-        if (Interlocked.CompareExchange(ref _residencyStarted, 1, 0) != 0)
-        {
-            return;
-        }
-
-        _ = RunBackfillResidencyLoopAsync();
-    }
-
-    private async Task RunBackfillResidencyLoopAsync()
-    {
-        try
-        {
-            await Task.Delay(BackfillStartupDelay);
-
-            while (true)
-            {
-                var processed = await RunBackfillRoundAsync();
-
-                // 0 = 本轮清零（无待处理条目）：循环退出，之后新增扫描源经扫描流程触发。
-                // -1 = 本轮被扫描触发的回填占用互锁（或取消）：让出，按间隔重试。
-                if (processed == 0)
-                {
-                    return;
-                }
-
-                await Task.Delay(BackfillResidencyInterval);
-            }
-        }
-        catch (Exception)
-        {
-            // 数据库等基础设施异常时终止常驻循环：反复重试只会持续占盘且必然失败，
-            // 落下的条目由下次索引或下次启动接手。静默即可，不打扰用户。
-        }
-    }
-
-
-    /// <summary>扫描任务进入或退出后统一刷新相关命令的可用状态。</summary>
-    private void NotifyIndexingStateChanged()
-    {
-        StartIndexingCommand.NotifyCanExecuteChanged();
-        ReindexFolderCommand.NotifyCanExecuteChanged();
     }
 
     /// <summary>移除扫描源并清理其下的索引条目；返回清理的索引条目数。</summary>
@@ -1058,42 +745,6 @@ public sealed partial class SettingsViewModel : ObservableObject
             }
         }, CancellationToken.None);
     }
-
-    /// <summary>对全部启用的扫描源执行索引扫描。</summary>
-    [RelayCommand(CanExecute = nameof(CanStartIndexing))]
-    public async Task StartIndexingAsync()
-    {
-        if (IsIndexing)
-        {
-            return;
-        }
-
-        IsIndexing = true;
-        NotifyIndexingStateChanged();
-
-        try
-        {
-            foreach (var row in Folders.Where(f => f.Folder.IsEnabled).ToList())
-            {
-                await ScanFolderAsync(row);
-            }
-
-            StatusText = "索引完成";
-            StartMetadataBackfillAsync();
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException
-                                      or UnauthorizedAccessException)
-        {
-            StatusText = "索引中断，请检查目录权限后重试";
-        }
-        finally
-        {
-            IsIndexing = false;
-            NotifyIndexingStateChanged();
-        }
-    }
-
-    private bool CanStartIndexing() => !IsIndexing;
 
     private async Task SaveSettingsAsync(AppSettings settings)
     {

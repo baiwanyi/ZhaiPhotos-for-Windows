@@ -20,7 +20,7 @@ namespace ZhaiPhotos.UI.Tests.ViewModels;
 public sealed class GalleryViewModelPaginationTests
 {
     /// <summary>页大小：与 GalleryViewModel 的私有常量保持一致（半页留余量便于翻页断言）。</summary>
-    private const int PageSize = 200;
+    private const int PageSize = 50;
 
     /// <summary>
     /// 支持真实分页语义的内存仓储：按 ModifiedUtc 降序排列，键集游标从 LastId 之后续页
@@ -145,6 +145,10 @@ public sealed class GalleryViewModelPaginationTests
                 IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>(
                 [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Path, i.FileSize, i.ModifiedUtc, i.ContentHash, i.QuickHash))]);
+
+        public Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([.. Items.Where(i => paths.Contains(i.Path))]);
     }
 
     /// <summary>分页收藏内存仓储：基于媒体条目桩按收藏态过滤，记录收藏查询条件。</summary>
@@ -354,6 +358,7 @@ public sealed class GalleryViewModelPaginationTests
         repository,
         favorites ?? new PagedFavoriteRepository(repository),
         new StubFavoriteGroupRepository(),
+        new StubFolderLazyIndexService(),
         new StubThumbnailService(),
         new StubRecycleBin(),
         new InlineDispatcherQueue());
@@ -373,9 +378,13 @@ public sealed class GalleryViewModelPaginationTests
         Assert.Equal(2 * PageSize, viewModel.Items.Count);
         Assert.True(viewModel.HasMore);
 
-        await viewModel.LoadMoreAsync();
+        // 持续翻页至收口：450 项 / 每页 50 共 9 页，末页满页后需再取一次空页才收口。
+        while (viewModel.HasMore)
+        {
+            await viewModel.LoadMoreAsync();
+        }
 
-        // 450 条全部加载完毕：页未满（50 < 200）即收口，翻页命令不可再执行。
+        // 450 条全部加载完毕，翻页命令不可再执行。
         Assert.Equal(450, viewModel.Items.Count);
         Assert.False(viewModel.HasMore);
         Assert.False(viewModel.LoadMoreCommand.CanExecute(null));
@@ -407,8 +416,8 @@ public sealed class GalleryViewModelPaginationTests
         Assert.Equal(lastOfFirstPage.Item.ModifiedUtc, keyset.LastUtc);
 
         // 页与页拼接不重复。
-        Assert.Equal(400, viewModel.Items.Count);
-        Assert.Equal(400, viewModel.Items.Select(i => i.Id).Distinct().Count());
+        Assert.Equal(2 * PageSize, viewModel.Items.Count);
+        Assert.Equal(2 * PageSize, viewModel.Items.Select(i => i.Id).Distinct().Count());
     }
 
     [Fact]
@@ -449,7 +458,7 @@ public sealed class GalleryViewModelPaginationTests
         Assert.Equal(PageSize, viewModel.Items.Count);
         Assert.True(viewModel.HasMore);
 
-        // 取消收藏当前末条：集合原地收缩（200 → 199），收藏行删除后下一页偏移必须同步减一。
+        // 取消收藏当前末条：集合原地收缩（50 → 49），收藏行删除后下一页偏移必须同步减一。
         var shrinking = viewModel.Items[^1];
         await viewModel.ToggleFavoriteAsync(shrinking);
         Assert.Equal(PageSize - 1, viewModel.Items.Count);
@@ -463,11 +472,11 @@ public sealed class GalleryViewModelPaginationTests
 
         // 页与页拼接不重复：取消收藏的条目既不在集合中也不再被拉取。
         var ids = viewModel.Items.Select(i => i.Id).ToList();
-        Assert.Equal(249, ids.Count);
+        Assert.Equal(2 * PageSize - 1, ids.Count);
         Assert.Equal(ids.Count, ids.Distinct().Count());
         Assert.DoesNotContain(shrinking.Id, ids);
         Assert.Contains(cursorAnchorId, ids);
-        Assert.False(viewModel.HasMore);
+        Assert.True(viewModel.HasMore);
     }
 
     [Fact]

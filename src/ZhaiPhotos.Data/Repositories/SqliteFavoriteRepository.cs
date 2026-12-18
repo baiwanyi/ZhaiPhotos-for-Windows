@@ -715,8 +715,13 @@ public sealed class SqliteFavoriteRepository : IFavoriteRepository
                 ModifiedUtc = ParseUtc(reader.GetString(16)),
                 IndexedUtc = ParseUtc(reader.GetString(17)),
                 TakenUtc = reader.IsDBNull(18) ? null : ParseUtc(reader.GetString(18)),
-                Width = reader.IsDBNull(19) ? null : reader.GetInt32(19),
-                Height = reader.IsDBNull(20) ? null : reader.GetInt32(20),
+                // 索引行缺宽高时退回收藏快照，避免老库里未回填元数据的收藏项一律显示为正方形。
+                Width = reader.IsDBNull(19)
+                    ? (reader.IsDBNull(6) ? null : reader.GetInt32(6))
+                    : reader.GetInt32(19),
+                Height = reader.IsDBNull(20)
+                    ? (reader.IsDBNull(7) ? null : reader.GetInt32(7))
+                    : reader.GetInt32(20),
                 DurationMs = reader.IsDBNull(21) ? null : reader.GetInt64(21),
                 Rating = reader.GetInt32(22),
                 RandomRank = reader.IsDBNull(23) ? null : reader.GetInt64(23),

@@ -92,6 +92,14 @@ public interface IMediaItemRepository
             IReadOnlyList<string> paths,
             CancellationToken cancellationToken = default);
 
+    /// <summary>按路径批量取回完整媒体条目（供懒索引窗口写入后回填主键、指纹与元数据）。</summary>
+    /// <param name="paths">文件路径集合。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>已入库的媒体条目；未入库路径不返回。</returns>
+    Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken = default);
+
     /// <summary>按偏移量定位单条条目，用于随机抽样。</summary>
     /// <param name="kind">媒体类型；为 null 时不限制。</param>
     /// <param name="offset">跳过的条目数，须大于等于 0。</param>

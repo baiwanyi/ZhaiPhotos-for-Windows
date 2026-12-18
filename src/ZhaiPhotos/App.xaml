@@ -42,9 +42,9 @@
                     <!-- 列表项蒙版 -->
                     <SolidColorBrush x:Key="ZhaiPhotosItemHover"
                                      Color="#000000"/>
-                    <!-- 缩略图骨架屏：加载中的占位底色，取接近内容区的浅灰，避免加载完成时对比过强 -->
+                    <!-- 缩略图骨架屏：加载中的占位底色，取明显可见的浅灰，确保等待缩略图期间可辨认为占位 -->
                     <SolidColorBrush x:Key="ZhaiPhotosSkeletonBrush"
-                                     Color="#F0F0F0"/>
+                                     Color="#D9D9D9"/>
                     <!-- 浮在缩略图之上的时长角标：底色 + 文字色一对，均不随主题变化。
                          压在图片内容之上，且角标底恒为半透明黑，故文字恒为白；
                          若底色随主题反转（浅色主题下变浅灰），白字将不可读。
@@ -94,9 +94,9 @@
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="ZhaiPhotosItemHover"
                                      Color="#FFFFFF"/>
-                    <!-- 缩略图骨架屏：加载中的占位底色，深色主题下同取更浅的灰以与内容区区分 -->
+                    <!-- 缩略图骨架屏：加载中的占位底色，深色主题下取与深色背景有区分的灰 -->
                     <SolidColorBrush x:Key="ZhaiPhotosSkeletonBrush"
-                                     Color="#333333"/>
+                                     Color="#404040"/>
                     <!-- 角标底与文字色：与 Default 同值，理由见上方 Default 字典中的同名键注释。 -->
                     <SolidColorBrush x:Key="ZhaiPhotosItemOverlayBrush"
                                      Color="#80000000"/>

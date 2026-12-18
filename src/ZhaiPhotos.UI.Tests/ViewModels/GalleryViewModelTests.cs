@@ -80,9 +80,36 @@ public sealed class GalleryViewModelTests
             return Task.FromResult<IReadOnlyList<MediaItem>>(matched);
         }
 
+        /// <summary>元数据批量回写记录，供首屏尺寸补写断言。</summary>
+        public List<MediaMetadataUpdate> MetadataUpdates { get; } = [];
+
         public Task UpdateMetadataBatchAsync(
             IReadOnlyList<MediaMetadataUpdate> updates,
-            CancellationToken cancellationToken = default) => Task.CompletedTask;
+            CancellationToken cancellationToken = default)
+        {
+            MetadataUpdates.AddRange(updates);
+
+            foreach (var update in updates)
+            {
+                if (update.Result is not { Width: > 0, Height: > 0 })
+                {
+                    continue;
+                }
+
+                var index = Items.FindIndex(item => item.Id == update.Id);
+
+                if (index >= 0)
+                {
+                    Items[index] = Items[index] with
+                    {
+                        Width = update.Result.Width,
+                        Height = update.Result.Height
+                    };
+                }
+            }
+
+            return Task.CompletedTask;
+        }
 
         public Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
             int limit, CancellationToken cancellationToken = default) =>
@@ -97,6 +124,10 @@ public sealed class GalleryViewModelTests
                 IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>(
                 [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Path, i.FileSize, i.ModifiedUtc, i.ContentHash, i.QuickHash))]);
+
+        public Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+            IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([.. Items.Where(i => paths.Contains(i.Path))]);
 
         public Task<MediaItem?> GetAtOffsetAsync(
             MediaKind? kind, int offset, CancellationToken cancellationToken = default) =>
@@ -226,12 +257,22 @@ public sealed class GalleryViewModelTests
         }
     }
 
-    /// <summary>缩略图服务桩：无位图产物，仅承载淘汰事件订阅。</summary>
+    /// <summary>缩略图服务桩：无位图产物，仅承载用户设置的显示尺寸探测结果。</summary>
     private sealed class StubThumbnailService : IThumbnailService
     {
+        private readonly object _dimensionGate = new();
+
         public event Action<string>? ThumbnailEvicted;
 
         public double RasterizationScale { get; set; } = 1.0;
+
+        public Dictionary<string, (int Width, int Height)> Dimensions { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public List<string> DimensionRequests { get; } = [];
+
+        /// <summary>可选的探测处理器：为空时按 Dimensions 字典同步返回。</summary>
+        public Func<string, CancellationToken, Task<(int Width, int Height)?>>? DimensionHandler { get; set; }
 
         public Task<BitmapImage?> GetThumbnailAsync(
             long mediaId, string? contentHash, string path, int size, bool highPriority = false,
@@ -242,8 +283,32 @@ public sealed class GalleryViewModelTests
 
         public void Invalidate(long mediaId, string? contentHash, string path) { }
 
-        public Task<(int Width, int Height)?> GetDimensionsAsync(
-            string path, CancellationToken cancellationToken = default) => Task.FromResult<(int, int)?>(null);
+        public async Task<(int Width, int Height)?> GetDimensionsAsync(
+            string path, CancellationToken cancellationToken = default)
+        {
+            lock (_dimensionGate)
+            {
+                DimensionRequests.Add(path);
+            }
+
+            if (DimensionHandler is { } handler)
+            {
+                return await handler(path, cancellationToken).ConfigureAwait(false);
+            }
+
+            return Dimensions.TryGetValue(path, out var size)
+                ? ((int Width, int Height)?)size
+                : null;
+        }
+
+        /// <summary>线程安全地查询是否已探测过指定路径。</summary>
+        public bool HasDimensionRequest(string path)
+        {
+            lock (_dimensionGate)
+            {
+                return DimensionRequests.Contains(path);
+            }
+        }
 
         public void RaiseEvicted(string path) => ThumbnailEvicted?.Invoke(path);
     }
@@ -297,11 +362,14 @@ public sealed class GalleryViewModelTests
     private static GalleryViewModel CreateViewModel(
         InMemoryMediaItemRepository repository,
         InMemoryFavoriteRepository? favorites = null,
-        InMemoryFavoriteGroupRepository? favoriteGroups = null) => new(
+        InMemoryFavoriteGroupRepository? favoriteGroups = null,
+        StubFolderLazyIndexService? folderLazyIndex = null,
+        StubThumbnailService? thumbnails = null) => new(
         repository,
         favorites ?? new InMemoryFavoriteRepository(),
         favoriteGroups ?? new InMemoryFavoriteGroupRepository(),
-        new StubThumbnailService(),
+        folderLazyIndex ?? new StubFolderLazyIndexService(),
+        thumbnails ?? new StubThumbnailService(),
         new StubRecycleBin(),
         new InlineDispatcherQueue());
 
@@ -399,6 +467,349 @@ public sealed class GalleryViewModelTests
         {
             File.Delete(path);
         }
+    }
+
+    private static MediaItem CreateFolderFile(int index, MediaKind kind = MediaKind.Image, string? fileName = null)
+    {
+        var name = fileName ?? $"file-{index:D4}.jpg";
+        var timestamp = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).AddMinutes(index);
+
+        return new MediaItem
+        {
+            Path = $"D:\\Lib\\{name}",
+            FileName = name,
+            Directory = "D:\\Lib",
+            Kind = kind,
+            FileSize = 1024 + index,
+            CreatedUtc = timestamp,
+            ModifiedUtc = timestamp,
+            IndexedUtc = timestamp,
+            TakenUtc = timestamp
+        };
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_文件夹视图_显示首页并只索引首页()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        lazyIndex.DirectoryFiles.AddRange(Enumerable.Range(1, 500).Select(i => CreateFolderFile(i)));
+        var viewModel = CreateViewModel(new InMemoryMediaItemRepository(), folderLazyIndex: lazyIndex);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        Assert.Equal(50, viewModel.Items.Count);
+        Assert.Equal(500, viewModel.PhotoTotal);
+        Assert.Equal(0, viewModel.VideoTotal);
+        Assert.True(viewModel.HasMore);
+
+        // 打开目录只索引首页 50 项，不再提前预取后两页。
+        Assert.Single(lazyIndex.IndexedPathBatches);
+        Assert.Equal(50, lazyIndex.IndexedPathBatches[0].Count);
+        Assert.All(viewModel.Items, item => Assert.True(item.Id > 0));
+        Assert.Equal("共 500 项", viewModel.StatusText);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_首屏骨架按探测到的真实比例呈现()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var wide = CreateFolderFile(1, fileName: "wide.jpg");
+        var tall = CreateFolderFile(2, fileName: "tall.jpg");
+        lazyIndex.DirectoryFiles.AddRange([wide, tall]);
+
+        var thumbnails = new StubThumbnailService();
+        thumbnails.Dimensions[wide.Path] = (1600, 900);
+        thumbnails.Dimensions[tall.Path] = (900, 1600);
+
+        var viewModel = CreateViewModel(
+            new InMemoryMediaItemRepository(), folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        var wideVm = viewModel.Items.Single(item => item.FileName == "wide.jpg");
+        var tallVm = viewModel.Items.Single(item => item.FileName == "tall.jpg");
+        Assert.Equal(1600.0 / 900.0, wideVm.AspectRatio, precision: 4);
+        Assert.Equal(900.0 / 1600.0, tallVm.AspectRatio, precision: 4);
+        Assert.Equal(1600, wideVm.Item.Width);
+        Assert.Equal(900, wideVm.Item.Height);
+        Assert.Contains(wide.Path, thumbnails.DimensionRequests);
+        Assert.Contains(tall.Path, thumbnails.DimensionRequests);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_已索引条目先于尺寸探测显示()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var repository = new InMemoryMediaItemRepository();
+        var indexed = CreateFolderFile(1) with { Width = 1600, Height = 900 };
+        var unindexed = CreateFolderFile(2);
+        lazyIndex.DirectoryFiles.AddRange([indexed, unindexed]);
+        repository.Items.Add(indexed with { Id = 100, QuickHash = "quick-1" });
+
+        var thumbnails = new StubThumbnailService();
+        var probeGate = new TaskCompletionSource<(int Width, int Height)?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        thumbnails.DimensionHandler = (path, _) =>
+            path == unindexed.Path ? probeGate.Task : Task.FromResult<(int Width, int Height)?>(null);
+
+        var viewModel = CreateViewModel(repository, folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+        var load = viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+        var start = DateTimeOffset.UtcNow;
+
+        while (!thumbnails.HasDimensionRequest(unindexed.Path)
+               && DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(2))
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(thumbnails.HasDimensionRequest(unindexed.Path));
+        Assert.Single(viewModel.Items);
+        Assert.Equal(indexed.Path, viewModel.Items[0].Item.Path);
+        Assert.False(viewModel.IsQuerying);
+
+        probeGate.SetResult((1200, 800));
+        await load;
+
+        Assert.Equal(2, viewModel.Items.Count);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_首批无已知尺寸_探测期间不撤查询态()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var first = CreateFolderFile(1);
+        var second = CreateFolderFile(2);
+        lazyIndex.DirectoryFiles.AddRange([first, second]);
+
+        var thumbnails = new StubThumbnailService();
+        var probeGate = new TaskCompletionSource<(int Width, int Height)?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        thumbnails.DimensionHandler = (_, _) => probeGate.Task;
+
+        var viewModel = CreateViewModel(
+            new InMemoryMediaItemRepository(), folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+        var load = viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+        var start = DateTimeOffset.UtcNow;
+
+        while (!thumbnails.HasDimensionRequest(first.Path)
+               && DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(2))
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(thumbnails.HasDimensionRequest(first.Path));
+        Assert.Empty(viewModel.Items);
+        Assert.True(viewModel.IsQuerying);
+
+        probeGate.SetResult((1600, 900));
+        await load;
+
+        Assert.Equal(2, viewModel.Items.Count);
+        Assert.False(viewModel.IsQuerying);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_已索引缺尺寸条目_补探测后只更新宽高不二次索引()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var repository = new InMemoryMediaItemRepository();
+        var file = CreateFolderFile(1);
+        lazyIndex.DirectoryFiles.Add(file);
+        repository.Items.Add(file with { Id = 101, QuickHash = "quick-1" });
+
+        var thumbnails = new StubThumbnailService();
+        thumbnails.Dimensions[file.Path] = (1920, 1080);
+
+        var viewModel = CreateViewModel(repository, folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        var stored = Assert.Single(repository.Items);
+        var update = Assert.Single(repository.MetadataUpdates);
+        Assert.Equal(101, update.Id);
+        Assert.Equal(1920, stored.Width);
+        Assert.Equal(1080, stored.Height);
+        Assert.Equal(1920.0 / 1080.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
+        Assert.Empty(lazyIndex.IndexedPathBatches);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_库内缺快速指纹_仍按路径回写宽高()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var repository = new InMemoryMediaItemRepository();
+        var file = CreateFolderFile(7);
+        lazyIndex.DirectoryFiles.Add(file);
+        repository.Items.Add(file with { Id = 103 });
+
+        var thumbnails = new StubThumbnailService();
+        thumbnails.Dimensions[file.Path] = (1365, 768);
+
+        var viewModel = CreateViewModel(repository, folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        var stored = Assert.Single(repository.Items);
+        var update = Assert.Single(repository.MetadataUpdates);
+        Assert.Equal(103, update.Id);
+        Assert.Equal(1365, stored.Width);
+        Assert.Equal(768, stored.Height);
+        Assert.Equal(1365.0 / 768.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_缺时长视频_不写已完成元数据()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var repository = new InMemoryMediaItemRepository();
+        var video = CreateFolderFile(1, MediaKind.Video, "clip-0001.mp4");
+        lazyIndex.DirectoryFiles.Add(video);
+        repository.Items.Add(video with { Id = 102, QuickHash = "quick-video" });
+
+        var thumbnails = new StubThumbnailService();
+        thumbnails.Dimensions[video.Path] = (1280, 720);
+
+        var viewModel = CreateViewModel(repository, folderLazyIndex: lazyIndex, thumbnails: thumbnails);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        Assert.Equal(1280.0 / 720.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
+        Assert.Empty(repository.MetadataUpdates);
+        Assert.Null(Assert.Single(repository.Items).DurationMs);
+    }
+
+    [Fact]
+    public async Task ApplyMediaFolderFilterAsync_已索引文件跳过_不二次索引()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        var repository = new InMemoryMediaItemRepository();
+
+        for (var i = 1; i <= 300; i++)
+        {
+            var file = CreateFolderFile(i);
+            lazyIndex.DirectoryFiles.Add(file);
+            repository.Items.Add(file with { Id = 1000 + i, QuickHash = $"quick-{i}" });
+        }
+
+        var viewModel = CreateViewModel(repository, folderLazyIndex: lazyIndex);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+
+        Assert.Equal(50, viewModel.Items.Count);
+
+        // 首页 50 项均已入库且文件未变化：直接复用库中条目，不发起二次索引。
+        Assert.Empty(lazyIndex.IndexedPathBatches);
+        Assert.All(viewModel.Items, item =>
+        {
+            Assert.True(item.Id > 0);
+            Assert.NotNull(item.Item.QuickHash);
+        });
+        Assert.Equal("共 300 项", viewModel.StatusText);
+    }
+
+    [Fact]
+    public async Task LoadMoreAsync_文件夹视图_追加下一页并只索引新页()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+        lazyIndex.DirectoryFiles.AddRange(Enumerable.Range(1, 1000).Select(i => CreateFolderFile(i)));
+        var viewModel = CreateViewModel(new InMemoryMediaItemRepository(), folderLazyIndex: lazyIndex);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+        Assert.Equal(50, viewModel.Items.Count);
+        Assert.Single(lazyIndex.IndexedPathBatches);
+        Assert.Equal(50, lazyIndex.IndexedPathBatches[0].Count);
+        Assert.True(viewModel.HasMore);
+
+        await viewModel.LoadMoreAsync();
+
+        Assert.Equal(100, viewModel.Items.Count);
+        Assert.Equal(2, lazyIndex.IndexedPathBatches.Count);
+        Assert.Equal(50, lazyIndex.IndexedPathBatches[1].Count);
+
+        // 翻页只索引新加载页，已索引的首页路径不重复写入。
+        var firstBatch = lazyIndex.IndexedPathBatches[0].ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.All(lazyIndex.IndexedPathBatches[1], path => Assert.DoesNotContain(path, firstBatch));
+    }
+
+    [Fact]
+    public async Task 文件夹视图_筛选与排序_在内存清单上重排且重置分页()
+    {
+        var lazyIndex = new StubFolderLazyIndexService();
+
+        for (var i = 1; i <= 250; i++)
+        {
+            lazyIndex.DirectoryFiles.Add(CreateFolderFile(i));
+        }
+
+        for (var i = 1; i <= 50; i++)
+        {
+            lazyIndex.DirectoryFiles.Add(CreateFolderFile(i, MediaKind.Video, $"video-{i:D3}.mp4"));
+        }
+
+        var viewModel = CreateViewModel(new InMemoryMediaItemRepository(), folderLazyIndex: lazyIndex);
+
+        await viewModel.ApplyMediaFolderFilterAsync("D:\\Lib", "Lib");
+        Assert.Equal(250, viewModel.PhotoTotal);
+        Assert.Equal(50, viewModel.VideoTotal);
+
+        await viewModel.ApplyKindFilterAsync(MediaKind.Video);
+        Assert.Equal(50, viewModel.Items.Count);
+        Assert.Equal(0, viewModel.PhotoTotal);
+        Assert.Equal(50, viewModel.VideoTotal);
+        Assert.False(viewModel.HasMore);
+
+        await viewModel.ApplyKindFilterAsync(null);
+        await viewModel.ApplySearchAsync("video-01");
+        Assert.Equal(10, viewModel.Items.Count);
+        Assert.All(viewModel.Items, item => Assert.StartsWith("video-01", item.FileName));
+
+        await viewModel.ApplySearchAsync(string.Empty);
+        await viewModel.ApplySortOrderAsync(MediaSortKey.FileName, SortDirection.Ascending);
+        Assert.Equal("file-0001.jpg", viewModel.Items[0].FileName);
+        Assert.True(viewModel.HasMore);
+    }
+
+    [Fact]
+    public async Task ApplyFavoritesOnlyAsync_已有尺寸的收藏条目_跳过尺寸探测()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        var favorites = new InMemoryFavoriteRepository();
+        favorites.Entries.Add(new FavoriteEntry
+        {
+            Item = CreateMedia(7, MediaKind.Image) with
+            {
+                ContentHash = "hash-7",
+                Width = 1600,
+                Height = 900
+            }
+        });
+        var thumbnails = new StubThumbnailService();
+
+        var viewModel = CreateViewModel(repository, favorites, thumbnails: thumbnails);
+
+        await viewModel.ApplyFavoritesOnlyAsync(true);
+
+        Assert.Single(viewModel.Items);
+        Assert.Empty(thumbnails.DimensionRequests);
+    }
+
+    [Fact]
+    public async Task ApplyFavoritesOnlyAsync_缺尺寸的本地收藏条目_按需探测真实比例()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        var favorites = new InMemoryFavoriteRepository();
+        var item = CreateMedia(8, MediaKind.Image) with { ContentHash = "hash-8" };
+        favorites.Entries.Add(new FavoriteEntry { Item = item });
+
+        var thumbnails = new StubThumbnailService();
+        thumbnails.Dimensions[item.Path] = (900, 1600);
+
+        var viewModel = CreateViewModel(repository, favorites, thumbnails: thumbnails);
+
+        await viewModel.ApplyFavoritesOnlyAsync(true);
+
+        Assert.Equal(900.0 / 1600.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
+        Assert.Contains(item.Path, thumbnails.DimensionRequests);
     }
 
     [Fact]

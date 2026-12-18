@@ -43,7 +43,7 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             created_utc  = excluded.created_utc,
             modified_utc = excluded.modified_utc,
             indexed_utc  = excluded.indexed_utc,
-            taken_utc    = excluded.taken_utc,
+            taken_utc    = COALESCE(media_items.taken_utc, excluded.taken_utc),
             width        = COALESCE(excluded.width, media_items.width),
             height       = COALESCE(excluded.height, media_items.height),
             duration_ms  = COALESCE(excluded.duration_ms, media_items.duration_ms),
@@ -719,6 +719,42 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         }
 
         return states;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<MediaItem>> GetByPathsAsync(
+        IReadOnlyList<string> paths,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        if (paths.Count == 0)
+        {
+            return [];
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        var items = new List<MediaItem>(paths.Count);
+
+        foreach (var chunk in paths.Chunk(MaxItemsPerBatch))
+        {
+            var names = SqliteInClause.Build(chunk.Length);
+
+            using var command = connection.CreateCommand();
+            command.CommandText = $"{SelectColumns} WHERE path IN ({names});";
+            SqliteInClause.Bind(command.Parameters, chunk);
+
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                items.Add(MapItem(reader));
+            }
+        }
+
+        return items;
     }
 
     /// <inheritdoc />

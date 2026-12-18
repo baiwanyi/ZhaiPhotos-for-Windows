@@ -12,7 +12,7 @@
     分区标题为 14 号无图标文字（BodyStrongTextBlockStyle），与 28 号的页头标题形成主次层级。
     分区内为 Win11 风格的行级卡片：每行由「图标 + 标题 + 副标题 + 右侧控件」构成，行间以分隔线断开；
     行内图标照常保留，无图标的行以等宽占位列保持文字左缘与标题行对齐。媒体库分区将图库与音乐库
-    合并为单卡片：两个「位置」行以 Expander 承载、展开后内嵌路径列表，末行「刷新库」统一负责索引。
+    合并为单卡片：两个「位置」行以 Expander 承载、展开后内嵌路径列表；图库索引由浏览文件夹时按浏览窗口懒索引触发，本页不提供手动索引入口。
     视图模式与缩略图尺寸不在本页提供，改由图库页工具栏的「显示和大小」菜单调整，
     避免同一偏好存在两处入口、两处状态需要互相同步。
     分区卡片底色取 ThemeResource 的 CardBackgroundFillColorDefaultBrush：必须随主题反转，
@@ -525,81 +525,6 @@
                                 </StackPanel>
                             </Expander>
 
-                            <Border
-                                Height="1"
-                                Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
-
-                            <!-- 行：刷新库。对全部启用的图库扫描源执行索引；
-                                 副标题默认显示上次建立索引的时间，索引进行中跟随进度文字。 -->
-                            <Grid Style="{StaticResource SettingsRowStyle}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-
-                                <!-- 刷新 E72C -->
-                                <FontIcon
-                                    Grid.Column="0"
-                                    Glyph="&#xE72C;"
-                                    Style="{StaticResource SettingsRowIconStyle}"/>
-
-                                <StackPanel
-                                    Grid.Column="1"
-                                    VerticalAlignment="Center"
-                                    Spacing="4">
-                                    <!-- 索引中：标题 / 指示器 / 进度文字同行，进度条独占下一行。 -->
-                                    <StackPanel
-                                        Orientation="Horizontal"
-                                        Spacing="8"
-                                        Visibility="{x:Bind ViewModel.IsIndexing, Mode=OneWay, Converter={StaticResource BoolToVisibility}}">
-                                        <TextBlock
-                                            VerticalAlignment="Center"
-                                            Style="{StaticResource BodyStrongTextBlockStyle}"
-                                            Text="刷新库"/>
-                                        <ProgressRing
-                                            Width="16"
-                                            Height="16"
-                                            IsActive="{x:Bind ViewModel.IsIndexing, Mode=OneWay}"/>
-                                        <TextBlock
-                                            VerticalAlignment="Center"
-                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                            Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind ViewModel.StatusText, Mode=OneWay}"/>
-                                    </StackPanel>
-
-                                    <!-- 常态：标题与上次索引时间分两行。 -->
-                                    <StackPanel
-                                        Visibility="{x:Bind ViewModel.IsIndexing, Mode=OneWay, Converter={StaticResource BoolToVisibilityInverted}}">
-                                        <TextBlock
-                                            Style="{StaticResource BodyStrongTextBlockStyle}"
-                                            Text="刷新库"/>
-                                        <TextBlock
-                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                            Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind ViewModel.LastIndexText, Mode=OneWay}"/>
-                                    </StackPanel>
-
-                                    <!-- 进度条仅索引期间可见；首次索引无历史条目时以不确定模式显示。
-                                         右侧留 16 与「立即索引」按钮拉开间距，避免进度条贴住按钮。 -->
-                                    <ProgressBar
-                                        Height="4"
-                                        Margin="0,0,16,0"
-                                        Maximum="100"
-                                        IsIndeterminate="{x:Bind ViewModel.IsIndexProgressIndeterminate, Mode=OneWay}"
-                                        Value="{x:Bind ViewModel.IndexProgress, Mode=OneWay}"
-                                        Visibility="{x:Bind ViewModel.IsIndexing, Mode=OneWay, Converter={StaticResource BoolToVisibility}}"/>
-                                </StackPanel>
-
-                                <!-- 索引期间由 StartIndexingCommand 的 CanExecute 自动禁用：
-                                     视图模型在进入 / 退出索引时都会 NotifyCanExecuteChanged，
-                                     不必再单独绑 IsIndexing 取反。 -->
-                                <Button
-                                    Grid.Column="2"
-                                    VerticalAlignment="Center"
-                                    Command="{x:Bind ViewModel.StartIndexingCommand}"
-                                    Content="立即索引"/>
-                            </Grid>
                         </StackPanel>
                     </Border>
                 </StackPanel>

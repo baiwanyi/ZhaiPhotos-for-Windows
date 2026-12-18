@@ -1,7 +1,6 @@
 /**
  * 设置页代码后置——媒体库与音乐库（partial）。
- * 职责：图库扫描源与音乐目录的添加 / 移除、手动触发索引、媒体库「位置」行 Expander
- *      的头部内边距归零。
+ * 职责：图库扫描源与音乐目录的添加 / 移除、媒体库「位置」行 Expander 的头部内边距归零。
  * 复用约定：目录选取统一经 Microsoft.Windows.Storage.Pickers 的 FolderPicker（构造传
  *          Owner.AppWindow.Id 完成归属）；增删一律委托 SettingsViewModel 的 Command。
  * 关键约束：移除扫描源前需二次确认（会清理索引记录）；Expander 头 Padding 由样式

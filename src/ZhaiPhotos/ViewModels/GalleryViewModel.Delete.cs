@@ -202,6 +202,17 @@ public sealed partial class GalleryViewModel
                 SelectedItem = null;
             }
 
+            // 文件夹视图以内存清单分页：同步移除已删路径并收缩已加载计数，后续统计与翻页才对得上。
+            if (_directoryPath is not null)
+            {
+                await _dispatcherQueue.EnqueueAsync(() =>
+                {
+                    RemoveFolderEntriesCore(deletedPaths);
+                    StartFolderWindowIndex(_loadSequence);
+                    OnPropertyChanged(nameof(ItemCount));
+                });
+            }
+
             // 页头统计反映的是筛选结果全量规模，删除后须同步收缩，但不重载列表本身。
             await RefreshStatisticsAsync(_loadSequence);
         }
@@ -249,6 +260,12 @@ public sealed partial class GalleryViewModel
             if (SelectedItem is not null && targets.Contains(SelectedItem))
             {
                 SelectedItem = null;
+            }
+
+            if (_directoryPath is not null)
+            {
+                RemoveFolderEntriesCore([.. targets.Select(target => target.Item.Path)]);
+                StartFolderWindowIndex(_loadSequence);
             }
 
             OnPropertyChanged(nameof(ItemCount));

@@ -51,7 +51,7 @@ public sealed partial class GalleryPage
     /// <summary>各滚动视图最近一次窗口化的索引区间：把取消限定在「滚出窗口」的差集上。</summary>
     private readonly Dictionary<ScrollViewer, (int First, int Last)> _lastViewportWindows = [];
 
-    /// <summary>滚动接近底部时加载下一页；两视图共用。</summary>
+    /// <summary>滚动接近底部时加载下一页并索引新页；两视图共用，惯性滚动过程中也响应。</summary>
     private async void OnScrollViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
         // 仅处理自适应视图的外层滚动与方形视图的内部滚动。
@@ -63,18 +63,13 @@ public sealed partial class GalleryPage
 
         // 拖动/惯性中间态也更新视口窗口：调度器提交受 tick 限流（每拍 ≤4 条）无洪峰风险，
         // 滚动过程中实时收编可让新条目边滚边解，无需等滚动停止（等待感的主要来源）。
-        if (e.IsIntermediate)
-        {
-            UpdateViewportWindow(viewer);
-            return;
-        }
-
-        // 滚动停止：按视口窗口驱动恢复与取消（O(log n + 窗口)，与总条目数无关）。
         UpdateViewportWindow(viewer);
 
-        // 距底部两屏内即预取，避免用户滚到底后看到空白。
+        // 距底部两屏内即加载下一页（含惯性滚动途中）：接近底部就加载并索引第二页，
+        // 不等滚到底才动作；Loading 守卫阻止连续滚动事件重复发起。
         var remaining = viewer.ExtentHeight - viewer.VerticalOffset - viewer.ViewportHeight;
-        if (remaining > viewer.ViewportHeight * 2)
+
+        if (remaining > viewer.ViewportHeight * 2 || !ViewModel.HasMore || ViewModel.IsLoading)
         {
             return;
         }

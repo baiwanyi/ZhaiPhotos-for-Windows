@@ -1,6 +1,8 @@
 /**
- * 媒体库索引服务：把本地文件夹中的图片与视频扫描入库，并与既有索引做对账。
- * 职责：枚举受支持文件、批量写入索引（含全文件 SHA-256 内容指纹）、移除已失效记录、更新扫描源的最后扫描时间。
+ * 媒体库索引服务：把本地文件夹中的图片与视频扫描入库，并与既有索引做对账；
+ * 同时提供文件夹浏览时的按需懒索引入口（直读当前目录清单 + 按浏览窗口写入索引）。
+ * 职责：枚举受支持文件、批量写入索引（两级内容指纹）、移除已失效记录、更新扫描源的最后扫描时间；
+ *      按目录直读清单（不递归）与按路径窗口入库供浏览驱动索引复用同一套指纹与写入逻辑。
  * 复用约定：目录枚举经 IMediaFileEnumerator 注入（默认实现走 System.IO.EnumerationOptions），
  *          便于测试替换；时间统一取自注入的 TimeProvider，便于测试；
  *          指纹统一经 MediaContentHasher 计算，供独立收藏表按内容跨目录关联。
@@ -24,10 +26,41 @@ using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.Core.Services;
 
+/// <summary>文件夹浏览时的按需索引入口：直读当前目录清单并按浏览窗口写入索引。</summary>
+public interface IFolderLazyIndexService
+{
+    /// <summary>列出目录直接包含的受支持媒体文件（不递归子目录）；尚未入库的条目主键为 0。</summary>
+    /// <param name="directoryPath">目录完整路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlyList<MediaItem>> ListDirectoryAsync(
+        string directoryPath,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>把浏览窗口对应的文件路径写入/更新到索引库；已索引且文件未变化的条目跳过，返回按路径索引的已入库条目。</summary>
+    /// <param name="paths">窗口内文件完整路径集合。</param>
+    /// <param name="progress">进度上报器；上报值为本窗口累计已处理条数（含已索引跳过项）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlyDictionary<string, MediaItem>> IndexPathsAsync(
+        IReadOnlyList<string> paths,
+        IProgress<IndexingProgress>? progress = null,
+        CancellationToken cancellationToken = default);
+}
+
 /// <summary>媒体库索引服务。</summary>
-public sealed class MediaIndexingService
+public sealed class MediaIndexingService : IFolderLazyIndexService
 {
     private const int BatchSize = 500;
+
+    /// <summary>当前目录直读枚举选项：不递归、不忽略不可访问异常、跳过隐藏/系统/临时与重解析点。</summary>
+    private static readonly EnumerationOptions DirectFileEnumerationOptions = new()
+    {
+        RecurseSubdirectories = false,
+        IgnoreInaccessible = false,
+        AttributesToSkip = FileAttributes.Hidden
+            | FileAttributes.System
+            | FileAttributes.Temporary
+            | FileAttributes.ReparsePoint
+    };
 
     /// <summary>对账删除的批大小：失效条目按批提交，内存占用与子树规模解耦。</summary>
     private const int ReconcileDeleteBatchSize = 500;
@@ -58,6 +91,8 @@ public sealed class MediaIndexingService
     private readonly IMediaFileEnumerator _fileEnumerator;
     private readonly TimeSpan _throttleMaxDelay;
     private readonly IFavoriteRepository? _favorites;
+    private readonly MediaMetadataBackfillService? _metadataBackfill;
+    private int _metadataBackfillRunning;
 
     /// <summary>初始化索引服务。</summary>
     /// <param name="mediaItems">媒体条目仓储。</param>
@@ -66,13 +101,15 @@ public sealed class MediaIndexingService
     /// <param name="fileEnumerator">文件枚举器；为空时使用真实文件系统实现，仅供测试注入。</param>
     /// <param name="throttleMaxDelay">规模化扫描的单批让出上限；为空时用默认值，<see cref="TimeSpan.Zero"/> 表示关闭节流（仅测试使用）。</param>
     /// <param name="favorites">收藏仓储；提供时用于按快速采样指纹预筛收藏候选并确认全量指纹（可为 null 跳过候选确认）。</param>
+    /// <param name="metadataBackfill">元数据回填服务；窗口索引入库后后台触发有限批次探测（可为 null 跳过）。</param>
     public MediaIndexingService(
         IMediaItemRepository mediaItems,
         ILibraryFolderRepository libraryFolders,
         TimeProvider? timeProvider = null,
         IMediaFileEnumerator? fileEnumerator = null,
         TimeSpan? throttleMaxDelay = null,
-        IFavoriteRepository? favorites = null)
+        IFavoriteRepository? favorites = null,
+        MediaMetadataBackfillService? metadataBackfill = null)
     {
         ArgumentNullException.ThrowIfNull(mediaItems);
         ArgumentNullException.ThrowIfNull(libraryFolders);
@@ -83,6 +120,7 @@ public sealed class MediaIndexingService
         _fileEnumerator = fileEnumerator ?? FileSystemMediaFileEnumerator.Instance;
         _throttleMaxDelay = throttleMaxDelay ?? DefaultThrottleMaxDelay;
         _favorites = favorites;
+        _metadataBackfill = metadataBackfill;
     }
 
     /// <summary>扫描指定扫描源并同步索引。</summary>
@@ -162,6 +200,173 @@ public sealed class MediaIndexingService
             indexedUtc,
             inaccessibleDirectories.Count,
             skippedReconcile);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<MediaItem>> ListDirectoryAsync(
+        string directoryPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+
+        return await Task.Run<IReadOnlyList<MediaItem>>(
+            () =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var directory = new DirectoryInfo(directoryPath);
+
+                if (!directory.Exists)
+                {
+                    return [];
+                }
+
+                var indexedUtc = _timeProvider.GetUtcNow();
+                var items = new List<MediaItem>();
+
+                foreach (var file in directory.EnumerateFiles("*", DirectFileEnumerationOptions))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (!MediaFileClassifier.IsSupported(file.Name))
+                    {
+                        continue;
+                    }
+
+                    items.Add(CreateItem(file, indexedUtc));
+                }
+
+                return items;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<string, MediaItem>> IndexPathsAsync(
+        IReadOnlyList<string> paths,
+        IProgress<IndexingProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        var distinctPaths = paths
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var result = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        if (distinctPaths.Count == 0)
+        {
+            return result;
+        }
+
+        var indexedUtc = _timeProvider.GetUtcNow();
+        var batch = new List<MediaItem>(BatchSize);
+        var handled = 0;
+
+        // 已索引判定：查库取既有条目，文件大小与修改时间一致且已有采样指纹的视为已索引；
+        // 这些文件不重算指纹、不写库，只计入进度后跳过（避免二次索引）。
+        var existingItems = await _mediaItems.GetByPathsAsync(distinctPaths, cancellationToken).ConfigureAwait(false);
+        var existingByPath = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in existingItems)
+        {
+            existingByPath[item.Path] = item;
+        }
+
+        foreach (var path in distinctPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var file = new FileInfo(path);
+
+            if (!file.Exists || !MediaFileClassifier.IsSupported(file.Name))
+            {
+                continue;
+            }
+
+            handled++;
+            var modifiedUtc = new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero);
+
+            if (existingByPath.TryGetValue(path, out var existing)
+                && !string.IsNullOrWhiteSpace(existing.QuickHash)
+                && existing.FileSize == file.Length
+                && existing.ModifiedUtc == modifiedUtc)
+            {
+                if (handled % BatchSize == 0)
+                {
+                    progress?.Report(new IndexingProgress(handled));
+                }
+
+                continue;
+            }
+
+            batch.Add(CreateItem(file, indexedUtc));
+
+            if (batch.Count >= BatchSize)
+            {
+                await FlushWindowBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+                batch.Clear();
+                progress?.Report(new IndexingProgress(handled));
+            }
+        }
+
+        if (batch.Count > 0)
+        {
+            await FlushWindowBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+            batch.Clear();
+        }
+
+        if (handled > 0)
+        {
+            progress?.Report(new IndexingProgress(handled));
+        }
+
+        // 按路径回查已入库条目：包含真实主键、采样/全量指纹与既有元数据，供浏览页面回填显示。
+        var items = await _mediaItems.GetByPathsAsync(distinctPaths, cancellationToken).ConfigureAwait(false);
+
+        foreach (var item in items)
+        {
+            result[item.Path] = item;
+        }
+
+        if (result.Count > 0)
+        {
+            StartMetadataBackfill();
+        }
+
+        return result;
+    }
+
+    /// <summary>窗口索引入库后后台推进元数据回填（最多 2 批）；同实例单飞，失败静默。</summary>
+    private void StartMetadataBackfill()
+    {
+        if (_metadataBackfill is null || Interlocked.CompareExchange(ref _metadataBackfillRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _metadataBackfill.BackfillAllAsync(maxBatches: 2).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 元数据回填为后台旁路：失败静默，未探测条目在下次窗口索引时继续推进。
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _metadataBackfillRunning, 0);
+            }
+        });
+    }
+
+    /// <summary>写入窗口索引批次：补齐两级指纹后按路径 Upsert。</summary>
+    private async Task FlushWindowBatchAsync(List<MediaItem> batch, CancellationToken cancellationToken)
+    {
+        await FillContentHashesAsync(batch, cancellationToken).ConfigureAwait(false);
+        await _mediaItems.UpsertBatchAsync(batch, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>写入一批条目、上报进度并清空批次，返回本批写入条数。</summary>

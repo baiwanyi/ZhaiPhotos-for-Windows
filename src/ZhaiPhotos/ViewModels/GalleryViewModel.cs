@@ -27,7 +27,7 @@ namespace ZhaiPhotos.ViewModels;
 /// <summary>图库页视图模型。</summary>
 public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 {
-    private const int PageSize = 200;
+    private const int PageSize = 50;
 
     /// <summary>切换视图触发后台强制 GC 的已释放条目数阈值：低于该值交由常规 GC 自然回收，
     /// 避免为几百 KB 的回收付出全堆标记的停顿。</summary>
@@ -46,12 +46,27 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     private readonly IMediaItemRepository _mediaItems;
     private readonly IFavoriteRepository _favorites;
     private readonly IFavoriteGroupRepository _favoriteGroups;
+    private readonly IFolderLazyIndexService _folderLazyIndex;
     private readonly IThumbnailService _thumbnails;
     private readonly IRecycleBinService _recycleBin;
     private readonly IUiDispatcher _dispatcherQueue;
 
-    /// <summary>宽高比批量写回完成（UI 线程触发）：等高虚拟化布局据此重建行几何表。</summary>
-    public event EventHandler? AspectRatiosApplied;
+    /// <summary>当前文件夹清单（当前目录直接文件，已过滤与排序）；文件夹视图懒索引的内存数据源。</summary>
+    private List<MediaItem> _folderFiles = [];
+    private List<MediaItem> _folderOrdered = [];
+
+    /// <summary>窗口内已入库条目缓存（路径 → 完整条目），以及已提交窗口索引的路径集合。</summary>
+    private readonly Dictionary<string, MediaItem> _folderIndexed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _folderIndexedPaths = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>文件夹视图已加载显示的条目数（按页推进）。</summary>
+    private int _folderLoadedCount;
+
+    /// <summary>未入库临时条目的负主键发生器：保证当前列表内每个临时条目主键唯一（查看器按主键定位）。</summary>
+    private long _nextFolderTempId;
+
+    private CancellationTokenSource? _folderIndexCts;
+    private int _folderIndexGeneration;
 
     /// <summary>条目集合被整体替换（切目录 / 筛选 / 搜索 / 重载）时触发。
     /// 翻页追加与删除只发 ItemCount 通知，不发本事件——页面据此区分「替换需回顶重建」
@@ -148,6 +163,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         IMediaItemRepository mediaItems,
         IFavoriteRepository favorites,
         IFavoriteGroupRepository favoriteGroups,
+        IFolderLazyIndexService folderLazyIndex,
         IThumbnailService thumbnails,
         IRecycleBinService recycleBin,
         IUiDispatcher? dispatcherQueue = null)
@@ -155,12 +171,14 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(mediaItems);
         ArgumentNullException.ThrowIfNull(favorites);
         ArgumentNullException.ThrowIfNull(favoriteGroups);
+        ArgumentNullException.ThrowIfNull(folderLazyIndex);
         ArgumentNullException.ThrowIfNull(thumbnails);
         ArgumentNullException.ThrowIfNull(recycleBin);
 
         _mediaItems = mediaItems;
         _favorites = favorites;
         _favoriteGroups = favoriteGroups;
+        _folderLazyIndex = folderLazyIndex;
         _thumbnails = thumbnails;
         _recycleBin = recycleBin;
         _dispatcherQueue = dispatcherQueue ?? new UiDispatcherAdapter(DispatcherQueue.GetForCurrentThread());
@@ -242,7 +260,9 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         _kindFilter = kind;
         ResetFavoriteGroupFilter();
         NotifyFilterChanged();
-        return ReloadAsync();
+        return _directoryPath is not null && !_onlyFavorites
+            ? ExecuteLoadAsync(reset: true, relist: false)
+            : ReloadAsync();
     }
 
     /// <summary>应用「仅收藏」筛选并重新加载。</summary>
@@ -271,7 +291,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         return ReloadAsync();
     }
 
-    /// <summary>应用媒体文件夹过滤并重新加载：显示该文件夹及其子目录下的全部媒体。</summary>
+    /// <summary>应用媒体文件夹过滤并重新加载：文件夹视图从磁盘实时列出当前目录直接文件，并按浏览窗口懒索引。</summary>
     /// <param name="path">文件夹完整路径。</param>
     /// <param name="displayName">文件夹显示名，用于页头标题。</param>
     public Task ApplyMediaFolderFilterAsync(string path, string displayName)
@@ -283,6 +303,14 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         _directoryPath = path;
         _directoryName = displayName;
         ResetFavoriteGroupFilter();
+
+        // 切换目录：丢弃上一个目录的内存清单与窗口索引缓存，进入时重新枚举当前目录。
+        _folderFiles = [];
+        _folderOrdered = [];
+        _folderIndexed.Clear();
+        _folderIndexedPaths.Clear();
+        _folderLoadedCount = 0;
+
         NotifyFilterChanged();
         return ReloadAsync();
     }
@@ -361,7 +389,9 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         // 否则增量分页会拿到与已加载页重复或错位的条目。
         _randomSeed = sortKey == MediaSortKey.Random ? Random.Shared.Next(1, 1000000) : 0;
 
-        return ReloadAsync();
+        return _directoryPath is not null && !_onlyFavorites
+            ? ExecuteLoadAsync(reset: true, relist: false)
+            : ReloadAsync();
     }
 
     /// <summary>应用搜索关键词并重新加载。</summary>
@@ -369,7 +399,9 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     public Task ApplySearchAsync(string searchText)
     {
         _searchText = searchText ?? string.Empty;
-        return ReloadAsync();
+        return _directoryPath is not null && !_onlyFavorites
+            ? ExecuteLoadAsync(reset: true, relist: false)
+            : ReloadAsync();
     }
 
     /// <summary>切换收藏状态。</summary>
@@ -609,6 +641,12 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     [RelayCommand(CanExecute = nameof(CanLoadMore))]
     public async Task LoadMoreAsync()
     {
+        // 滚动过程中的连续触发由守卫吸收：加载中不重复发起，否则旧的加载代数会被新请求作废。
+        if (IsLoading || !HasMore)
+        {
+            return;
+        }
+
         await ExecuteLoadAsync(reset: false);
     }
 
@@ -618,7 +656,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     /// <summary>与代数配套的取消源：切走后立即终止旧请求的尺寸预取，停止继续灌文件 IO。</summary>
     private CancellationTokenSource? _loadCts;
 
-    private async Task ExecuteLoadAsync(bool reset)
+    private async Task ExecuteLoadAsync(bool reset, bool relist = true)
     {
         // 不以 IsLoading 提前返回：快速切换文件夹时旧加载往往仍在途（尺寸预取与缩略图解码耗时），
         // 吞掉新请求会表现为「点了没反应」的卡顿。改为最新请求胜出——旧任务在各阶段检查代数后放弃。
@@ -629,6 +667,11 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         _loadCts?.Cancel();
         _loadCts = new CancellationTokenSource();
         var prefetchToken = _loadCts.Token;
+
+        // 任何新的加载都使旧窗口索引任务过期：新加载可能切换目录、筛选或重排清单。
+        _folderIndexCts?.Cancel();
+        _folderIndexCts = null;
+        _folderIndexGeneration++;
 
         IsLoading = true;
         LoadMoreCommand.NotifyCanExecuteChanged();
@@ -700,6 +743,13 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
         try
         {
+            // 文件夹视图：以当前目录磁盘清单为数据源，按浏览窗口懒索引，不再依赖全量索引库。
+            if (_directoryPath is not null && !_onlyFavorites)
+            {
+                await ExecuteFolderLoadAsync(reset, relist, sequence, prefetchToken);
+                return;
+            }
+
             // 非随机排序走键集分页：以已加载末条为界继续取，替代 OFFSET 深翻——
             // 后者在数十万条时每页都要全表 CASE 排序并丢弃前 N 行，翻得越深越慢；
             // 随机排序已由 random_rank 索引游标承担同样的职责。
@@ -722,8 +772,9 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             // 仓储内部使用 ConfigureAwait(false)，await 之后当前线程已是线程池线程；
             // ObservableCollection 与 BitmapImage 只能在 UI 线程操作，故条目创建放在此处、
             // 集合写入与位图加载切回 UI 线程。
-            var pageVms = new List<MediaItemViewModel>();
+            List<MediaItemViewModel> pageVms = [];
             var pageCount = 0;
+            List<(MediaItem Item, bool IsMissing)> sourceItems;
 
             if (_onlyFavorites)
             {
@@ -741,22 +792,33 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 });
 
                 pageCount = entries.Count;
-
-                foreach (var entry in entries)
-                {
-                    pageVms.Add(new MediaItemViewModel(
-                        entry.Item, _thumbnails.LoadThumbnailAsyncCore, entry.IsMissing));
-                }
+                sourceItems = [.. entries.Select(entry => (entry.Item, entry.IsMissing))];
             }
             else
             {
                 var page = await _mediaItems.QueryAsync(query);
                 pageCount = page.Count;
+                sourceItems = [.. page.Select(item => (item, false))];
+            }
 
-                foreach (var item in page)
-                {
-                    pageVms.Add(new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore));
-                }
+            // 显示骨架前补齐当前页缺失的宽高比（只读文件头，已有宽高/内存缓存命中跳过）：
+            // 等高布局与骨架屏从首帧即按真实比例呈现，不再先方图后等高重排。
+            // 收藏内容固定不索引；这里只探测本地文件仍在且宽高确实缺失的条目，缺失收藏不探测。
+            List<MediaItem> probeSource = [
+                .. sourceItems.Where(entry => !entry.IsMissing).Select(entry => entry.Item)
+            ];
+            var dimensions = await ProbeMissingDimensionsAsync(probeSource, prefetchToken).ConfigureAwait(false);
+            await PersistProbedDimensionsAsync(probeSource, dimensions, prefetchToken).ConfigureAwait(false);
+
+            foreach (var (sourceItem, isMissing) in sourceItems)
+            {
+                var item = dimensions.TryGetValue(sourceItem.Path, out var size)
+                    && sourceItem.Width is null
+                    && sourceItem.Height is null
+                    ? sourceItem with { Width = size.Width, Height = size.Height }
+                    : sourceItem;
+
+                pageVms.Add(new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore, isMissing));
             }
 
             List<MediaItemViewModel> pending = [];
@@ -771,9 +833,8 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             }
 
             // 集合替换是单次最大的 UI 块工作（数百容器同步生成），必须保持 Normal 优先级：
-            // 撤层也在 Normal 队列且排在预取之后，FIFO 保证替换先于撤层执行——
-            // 替换冻结全程被 loading 覆盖层遮蔽，撤层瞬间骨架屏已就位；若降为 Low，
-            // 撤层会先执行，露出空白网格后再裸奔大冻结，表现为卡死。
+            // 列表/骨架屏尽量早呈现，后续尺寸预取与缩略图提交都排在其后执行；若降为 Low，
+            // 替换会迟迟得不到执行，表现为切换后长时间空白无反馈。
             await _dispatcherQueue.EnqueueAsync(() =>
             {
                 // 入队与执行之间可能已有更新请求：过期请求放弃整块 UI 重建。快速连续切换时
@@ -833,6 +894,14 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 StatusText = $"共 {_items.Count} 项";
                 OnPropertyChanged(nameof(ItemCount));
 
+                if (reset)
+                {
+                    // 删除 spinner：集合替换完成即撤除加载态，直接呈现条目与骨架屏；
+                    // 尺寸探测与缩略图解码转后台渐进完成，不再等缩略图批才露出列表。
+                    IsQuerying = false;
+                    IsLoadFailed = false;
+                }
+
                 // 只提交本页新增条目：全量扫描会把头部瘦身置空的历史条目重新提交解码，
                 // 与瘦身叠加成「越翻页提交越多」的自激放大（实测第 5 页单次 906 条）。
                 // 被瘦身条目的重解改由页面按视口窗口经 RestoreEvictedInWindowAsync 驱动。
@@ -847,47 +916,12 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             if (reset)
             {
                 // 统计不阻塞主加载链：COUNT 在后台并行推进，回写前校验代数，
-                // 过期结果直接丢弃。页头数字允许比列表晚到位——撤层换来的首屏提前
-                // 远比「数字晚几百毫秒」重要。
+                // 过期结果直接丢弃。页头数字允许比列表晚到位。
                 _ = RefreshStatisticsAsync(sequence);
             }
 
-            // 先定宽高比再加载缩略图：位图到位时宽高比若已与预取值一致就不会重排，
-            // 否则每个条目都要先从方图跳到真实比例，整行跟着抖。
-            // 只对索引里没有宽高的条目探测文件头：后台元数据回填完成之后这里为空集合，
-            // 打开文件夹不产生任何文件 IO，转圈时长只剩一次 SQL 查询与缩略图解码。
-            var dimensionPending = pending.Where(i => i.NeedsDimensionProbe && !i.IsLocalMissing).ToList();
-
-            await PrefetchDimensionsAsync(dimensionPending, sequence, prefetchToken);
-
-            if (sequence != _loadSequence)
-            {
-                return;
-            }
-
-            // 提交本页未加载条目解码。reset 时视口尚未上报：首屏批同步等待保撤层时序，余量交调度器。
-            // 翻页发生在距底两屏内，新页头部是用户即将进入的区域——同样以批节奏立即提交
-            // （fire-and-forget，翻页无撤层无需等待），其余条目交调度器按视口优先级渐进。
-            if (reset)
-            {
-                await LoadThumbnailsForVisibleItemsAsync(pending, _loadSequence);
-            }
-            else
-            {
-                _ = LoadThumbnailsForVisibleItemsAsync(pending, _loadSequence);
-            }
-
-            if (reset && sequence == _loadSequence)
-            {
-                // 撤层点移到缩略图整页就绪之后（用户方案）：等待期间覆盖层显示进度与文字，
-                // 撤层时内容一次性完整呈现，避免逐张渐入的顿挫观感。
-                // 极端挂起由 ThumbnailWaitTimeout（批次收口）与下方 finally 兜底撤层保底。
-                await _dispatcherQueue.EnqueueAsync(() =>
-                {
-                    IsQuerying = false;
-                    IsLoadFailed = false;
-                });
-            }
+            // 首屏展示不等待缩略图解码：列表/骨架屏已通过上方撤除加载态呈现，缩略图在后台渐进加载。
+            _ = RunBackgroundAsync(LoadThumbnailsForVisibleItemsAsync(pending, _loadSequence));
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
         {
@@ -913,16 +947,718 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                     IsLoading = false;
                     LoadMoreCommand.NotifyCanExecuteChanged();
 
-                    // 兜底撤层：覆盖层是不透明全内容区遮罩，任何提前退出路径（作废 return、
-                    // 静默异常、取消传播）只要漏掉显式撤层，它就会永久卡在 Visible——
-                    // 此后布局照常、日志照常，唯独所有点击被遮罩吞掉，表现为「点了没反应」。
-                    // 正常路径已显式撤过，此处幂等；非 reset 加载本就未显示，同样无害。
+                    // 兜底清除加载态：异常/取消路径若漏掉显式清除，会让空状态与回顶逻辑
+                    // 错误地一直认为处于查询中；正常路径已在列表替换后立即清除，此处幂等。
                     if (IsQuerying)
                     {
                         IsQuerying = false;
                     }
                 });
             }
+        }
+    }
+
+    /// <summary>文件夹懒索引视图的单次加载（首屏/重排/重载/翻页）：先按正确比例显示清单页骨架屏，再推进窗口索引。</summary>
+    /// <param name="reset">是否重置并加载第一页；false 表示追加下一页。</param>
+    /// <param name="relist">重置时是否重新枚举磁盘目录（排序/搜索/筛选仅重排内存清单）。</param>
+    /// <param name="sequence">本次加载代数。</param>
+    /// <param name="token">取消令牌。</param>
+    private async Task ExecuteFolderLoadAsync(bool reset, bool relist, int sequence, CancellationToken token)
+    {
+        var directory = _directoryPath!;
+        List<MediaItem>? loadedFiles = null;
+        List<MediaItem>? ordered = null;
+        var preIndexed = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+        List<MediaItem>? pageFiles = null;
+        var pageIndexed = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, (int Width, int Height)>? pageDimensions = null;
+        List<MediaItem>? headFiles = null;
+        IReadOnlyDictionary<string, (int Width, int Height)>? headDimensions = null;
+        var headCount = 0;
+        var hasUnknownHeadDimensions = false;
+        var expectedStart = 0;
+
+        if (reset)
+        {
+            if (relist || _folderFiles.Count == 0)
+            {
+                loadedFiles = [.. await _folderLazyIndex.ListDirectoryAsync(directory, token)];
+                if (sequence != _loadSequence)
+                {
+                    return;
+                }
+
+                ordered = FolderFileOrder.Apply(
+                    loadedFiles, _kindFilter, _searchText, _sortKey, _sortDirection, _randomSeed);
+            }
+            else
+            {
+                ordered = FolderFileOrder.Apply(
+                    _folderFiles, _kindFilter, _searchText, _sortKey, _sortDirection, _randomSeed);
+            }
+
+            // 首页显示前预筛已入库条目：已索引且文件未变化的直接复用真实条目（主键/指纹/宽高）。
+            preIndexed = await PrefetchIndexedEntriesAsync(
+                ordered.GetRange(0, Math.Min(PageSize, ordered.Count)), token);
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            // 首页先提交宽高已知的已索引条目：冷缓存下不再为缺尺寸的少数条目挡住整个内容区。
+            headCount = Math.Min(PageSize, ordered.Count);
+            headFiles = ordered.GetRange(0, headCount);
+            var headProbeSource = headFiles
+                .Select(file => preIndexed.TryGetValue(file.Path, out var indexed) ? indexed : file)
+                .ToList();
+            var knownFiles = new List<MediaItem>(headCount);
+
+            for (var i = 0; i < headCount; i++)
+            {
+                if (headProbeSource[i].Width is > 0 && headProbeSource[i].Height is > 0)
+                {
+                    knownFiles.Add(headFiles[i]);
+                }
+            }
+
+            hasUnknownHeadDimensions = knownFiles.Count < headCount;
+            List<MediaItemViewModel> knownPending = [];
+
+            await _dispatcherQueue.EnqueueAsync(() =>
+            {
+                if (sequence != _loadSequence)
+                {
+                    return;
+                }
+
+                if (loadedFiles is not null)
+                {
+                    _folderFiles = loadedFiles;
+                    _folderIndexed.Clear();
+                    _folderIndexedPaths.Clear();
+                }
+
+                _folderOrdered = ordered!;
+                _folderLoadedCount = headCount;
+
+                foreach (var (path, item) in preIndexed)
+                {
+                    _folderIndexed[path] = item;
+                    _folderIndexedPaths.Add(path);
+                }
+
+                knownPending = ReplaceFolderPageCore(knownFiles);
+                HasMore = _folderLoadedCount < _folderOrdered.Count;
+                OnPropertyChanged(nameof(ItemCount));
+                RefreshFolderStatisticsCore();
+                StatusText = $"共 {_folderOrdered.Count} 项";
+
+                // 首批为空时保持查询态：否则 ShowEmptyState 会在补探测期间闪出「没有照片或视频」。
+                if (knownFiles.Count > 0)
+                {
+                    IsQuerying = false;
+                    IsLoadFailed = false;
+                }
+
+                StartFolderWindowIndex(sequence);
+            });
+
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            if (knownPending.Count > 0)
+            {
+                _ = RunBackgroundAsync(LoadThumbnailsForVisibleItemsAsync(knownPending, sequence));
+            }
+
+            if (!hasUnknownHeadDimensions)
+            {
+                return;
+            }
+
+            // 尺寸探测在首屏可见后继续：结果按原顺序补齐整页，并只回写已索引条目的宽高。
+            headDimensions = await ProbeMissingDimensionsAsync(headProbeSource, token);
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            await PersistProbedDimensionsAsync(headProbeSource, headDimensions, token);
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+        }
+        else
+        {
+            expectedStart = _folderLoadedCount;
+
+            if (expectedStart >= _folderOrdered.Count)
+            {
+                await _dispatcherQueue.EnqueueAsync(() =>
+                {
+                    if (sequence == _loadSequence)
+                    {
+                        HasMore = false;
+                        LoadMoreCommand.NotifyCanExecuteChanged();
+                    }
+                });
+                return;
+            }
+
+            var take = Math.Min(PageSize, _folderOrdered.Count - expectedStart);
+            pageFiles = _folderOrdered.GetRange(expectedStart, take);
+            pageIndexed = await PrefetchIndexedEntriesAsync(pageFiles, token);
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            // 追加前同样先补齐本页缺失尺寸，翻页追加的骨架也按正确等高比例呈现。
+            var pageProbeSource = pageFiles
+                .Select(file => pageIndexed.TryGetValue(file.Path, out var indexed) ? indexed : file)
+                .ToList();
+            pageDimensions = await ProbeMissingDimensionsAsync(pageProbeSource, token);
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+        }
+
+        List<MediaItemViewModel> pending = [];
+
+        await _dispatcherQueue.EnqueueAsync(() =>
+        {
+            if (sequence != _loadSequence)
+            {
+                return;
+            }
+
+            if (reset)
+            {
+                ApplyDimensions(_folderOrdered, _folderIndexed, 0, headCount, headDimensions!);
+                var existingByPath = Items.ToDictionary(
+                    item => item.Item.Path, item => item, StringComparer.OrdinalIgnoreCase);
+                var fullPage = BuildFolderVms(headFiles!, existingByPath);
+                pending = [.. fullPage.Where(item => !existingByPath.ContainsKey(item.Item.Path))];
+                ReplaceItemsCore(fullPage);
+                IsQuerying = false;
+                IsLoadFailed = false;
+            }
+            else
+            {
+                if (!CanAppendFolderPage(expectedStart, pageFiles!, sequence))
+                {
+                    // 探测期间列表发生变化（删除/重排）：放弃本次追加，等用户再次滚动触发。
+                    return;
+                }
+
+                foreach (var (path, item) in pageIndexed)
+                {
+                    _folderIndexed[path] = item;
+                    _folderIndexedPaths.Add(path);
+                }
+
+                ApplyDimensions(_folderOrdered, _folderIndexed, expectedStart, pageFiles!.Count, pageDimensions!);
+                pending = AppendFolderPageCore();
+            }
+
+            HasMore = _folderLoadedCount < _folderOrdered.Count;
+            OnPropertyChanged(nameof(ItemCount));
+            LoadMoreCommand.NotifyCanExecuteChanged();
+            RefreshFolderStatisticsCore();
+            StatusText = $"共 {_folderOrdered.Count} 项";
+
+            if (!reset)
+            {
+                // 首屏在已知尺寸提交时已启动；翻页仍在本页补齐后启动索引。
+                StartFolderWindowIndex(sequence);
+            }
+        });
+
+        if (sequence != _loadSequence)
+        {
+            return;
+        }
+
+        _ = RunBackgroundAsync(LoadThumbnailsForVisibleItemsAsync(pending, _loadSequence));
+    }
+
+    /// <summary>校验翻页追加前的清单状态未变（探测尺寸期间可能发生删除或重排）。</summary>
+    private bool CanAppendFolderPage(int expectedStart, List<MediaItem> expectedFiles, int sequence) =>
+        sequence == _loadSequence
+        && _folderLoadedCount == expectedStart
+        && _folderOrdered.Count >= expectedStart + expectedFiles.Count
+        && string.Equals(_folderOrdered[expectedStart].Path, expectedFiles[0].Path, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>把探测到的尺寸应用到清单切片与已索引条目缓存（已有宽高的条目保持原值）。</summary>
+    private static void ApplyDimensions(
+        List<MediaItem> ordered,
+        Dictionary<string, MediaItem> indexedCache,
+        int start,
+        int count,
+        IReadOnlyDictionary<string, (int Width, int Height)> dimensions)
+    {
+        if (dimensions.Count == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            var file = ordered[start + i];
+
+            if (!dimensions.TryGetValue(file.Path, out var size))
+            {
+                continue;
+            }
+
+            if (file.Width is null && file.Height is null)
+            {
+                file = file with { Width = size.Width, Height = size.Height };
+                ordered[start + i] = file;
+            }
+
+            if (indexedCache.TryGetValue(file.Path, out var indexed)
+                && (indexed.Width is null || indexed.Height is null))
+            {
+                indexedCache[file.Path] = indexed with
+                {
+                    Width = indexed.Width ?? size.Width,
+                    Height = indexed.Height ?? size.Height
+                };
+            }
+        }
+    }
+
+    /// <summary>把首屏补探测到的宽高只回写已有索引行，不触碰其他列，也不触发二次索引。</summary>
+    /// <remarks>预筛只认带 quick_hash 的条目；库里已有但指纹未回填的行仍需按路径取其主键来写尺寸。</remarks>
+    private async Task PersistProbedDimensionsAsync(
+        IReadOnlyList<MediaItem> sources,
+        IReadOnlyDictionary<string, (int Width, int Height)> dimensions,
+        CancellationToken cancellationToken)
+    {
+        if (dimensions.Count == 0)
+        {
+            return;
+        }
+
+        var sourceByPath = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var source in sources)
+        {
+            if (dimensions.ContainsKey(source.Path))
+            {
+                sourceByPath[source.Path] = source;
+            }
+        }
+
+        var unresolvedPaths = dimensions.Keys
+            .Where(path => !sourceByPath.TryGetValue(path, out var source) || source.Id <= 0)
+            .ToList();
+        var storedByPath = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        if (unresolvedPaths.Count > 0)
+        {
+            var storedItems = await _mediaItems
+                .GetByPathsAsync(unresolvedPaths, cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (var stored in storedItems)
+            {
+                storedByPath[stored.Path] = stored;
+            }
+        }
+
+        var updates = new List<MediaMetadataUpdate>(dimensions.Count);
+
+        foreach (var (path, size) in dimensions)
+        {
+            if (!sourceByPath.TryGetValue(path, out var source))
+            {
+                continue;
+            }
+
+            var stored = storedByPath.TryGetValue(path, out var existing) ? existing : null;
+
+            if (stored is not null
+                && (stored.FileSize != source.FileSize || stored.ModifiedUtc != source.ModifiedUtc))
+            {
+                continue;
+            }
+
+            var id = source.Id > 0 ? source.Id : stored?.Id ?? 0;
+
+            if (id <= 0 || source.Width is > 0 || source.Height is > 0
+                || stored?.Width is > 0 || stored?.Height is > 0)
+            {
+                continue;
+            }
+
+            var stateSource = stored ?? source;
+
+            // 元数据回写会同时置 Completed：视频尚无时长时交回后台回填，避免把时长永久钉成 null。
+            if (stateSource.Kind == MediaKind.Video && stateSource.DurationMs is null)
+            {
+                continue;
+            }
+
+            updates.Add(new MediaMetadataUpdate(
+                id,
+                new MediaMetadataProbeResult(size.Width, size.Height, stateSource.DurationMs),
+                DateTimeOffset.UtcNow));
+        }
+
+        if (updates.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await _mediaItems.UpdateMetadataBatchAsync(updates, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 尺寸落库失败只影响下一次冷启动命中，当前首屏已经可见，不打断加载。
+        }
+    }
+
+    /// <summary>查询指定切片中已入库且文件未变化的条目，供首屏/翻页直接复用并跳过二次索引。</summary>
+    private async Task<Dictionary<string, MediaItem>> PrefetchIndexedEntriesAsync(
+        List<MediaItem> files,
+        CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        if (files.Count == 0)
+        {
+            return result;
+        }
+
+        var existingItems = await _mediaItems
+            .GetByPathsAsync([.. files.Select(file => file.Path)], cancellationToken)
+            .ConfigureAwait(false);
+        var existingByPath = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in existingItems)
+        {
+            existingByPath[item.Path] = item;
+        }
+
+        foreach (var file in files)
+        {
+            if (existingByPath.TryGetValue(file.Path, out var item)
+                && !string.IsNullOrWhiteSpace(item.QuickHash)
+                && item.FileSize == file.FileSize
+                && item.ModifiedUtc == file.ModifiedUtc)
+            {
+                result[file.Path] = item;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>重置文件夹视图第一页（UI 线程调用）：提交指定清单，页预算仍为前 PageSize 项。</summary>
+    private List<MediaItemViewModel> ReplaceFolderPageCore(List<MediaItem> files)
+    {
+        _folderLoadedCount = Math.Min(PageSize, _folderOrdered.Count);
+        var page = BuildFolderVms(files);
+        ReplaceItemsCore(page);
+        return page;
+    }
+
+    /// <summary>追加文件夹视图下一页（UI 线程调用）：继续显示清单的下一段文件。</summary>
+    private List<MediaItemViewModel> AppendFolderPageCore()
+    {
+        var start = _folderLoadedCount;
+        var take = Math.Min(PageSize, Math.Max(0, _folderOrdered.Count - start));
+        var page = BuildFolderVms(_folderOrdered.GetRange(start, take));
+
+        foreach (var vm in page)
+        {
+            Items.Add(vm);
+        }
+
+        _folderLoadedCount += take;
+        return page;
+    }
+
+    /// <summary>按清单切片构建条目：已入库（文件未变化）用完整条目，否则用唯一负主键的临时条目先显示；复用已显示条目避免重复解码。</summary>
+    private List<MediaItemViewModel> BuildFolderVms(
+        List<MediaItem> files,
+        Dictionary<string, MediaItemViewModel>? reuse = null)
+    {
+        var result = new List<MediaItemViewModel>(files.Count);
+
+        foreach (var file in files)
+        {
+            if (reuse is not null && reuse.TryGetValue(file.Path, out var existing))
+            {
+                result.Add(existing);
+                continue;
+            }
+
+            MediaItem item;
+
+            if (_folderIndexed.TryGetValue(file.Path, out var indexed)
+                && indexed.FileSize == file.FileSize
+                && indexed.ModifiedUtc == file.ModifiedUtc)
+            {
+                item = indexed;
+
+                if ((item.Width is null || item.Height is null) && (file.Width is not null || file.Height is not null))
+                {
+                    item = item with
+                    {
+                        Width = item.Width ?? file.Width,
+                        Height = item.Height ?? file.Height
+                    };
+                }
+            }
+            else
+            {
+                item = file with { Id = --_nextFolderTempId };
+            }
+
+            result.Add(new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore));
+        }
+
+        return result;
+    }
+
+    /// <summary>文件夹视图页头统计：按当前过滤后的目录清单计算照片/视频总数。</summary>
+    private void RefreshFolderStatisticsCore()
+    {
+        PhotoTotal = _kindFilter is MediaKind.Video
+            ? 0
+            : _folderOrdered.Count(item => item.Kind == MediaKind.Image);
+        VideoTotal = _kindFilter is MediaKind.Image
+            ? 0
+            : _folderOrdered.Count(item => item.Kind == MediaKind.Video);
+        OnPropertyChanged(nameof(StatisticsText));
+    }
+
+    /// <summary>启动当前浏览窗口的懒索引：只覆盖当前已加载列表（首页 50；翻页后逐页追加）。</summary>
+    /// <param name="sequence">发起本次索引的加载代数。</param>
+    private void StartFolderWindowIndex(int sequence)
+    {
+        _folderIndexCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _folderIndexCts = cts;
+        var generation = ++_folderIndexGeneration;
+        _ = RunFolderWindowIndexAsync(sequence, generation, cts.Token);
+    }
+
+    /// <summary>后台执行窗口索引：只索引当前已加载列表，已索引（跨会话或本次会话）文件跳过，不二次索引。</summary>
+    private async Task RunFolderWindowIndexAsync(int sequence, int generation, CancellationToken token)
+    {
+        List<(string Path, long FileSize, DateTimeOffset ModifiedUtc)> toCheck = [];
+        var windowTotal = 0;
+        var windowAlreadyIndexed = 0;
+
+        await _dispatcherQueue.EnqueueAsync(() =>
+        {
+            if (sequence != _loadSequence || generation != _folderIndexGeneration)
+            {
+                return;
+            }
+
+            // 窗口 = 当前已加载列表：打开目录只索引首页 50；翻页后只追加新页，不提前预取后两页。
+            windowTotal = Math.Min(_folderOrdered.Count, _folderLoadedCount);
+
+            for (var i = 0; i < windowTotal; i++)
+            {
+                var file = _folderOrdered[i];
+
+                if (_folderIndexedPaths.Contains(file.Path))
+                {
+                    windowAlreadyIndexed++;
+                }
+                else
+                {
+                    toCheck.Add((file.Path, file.FileSize, file.ModifiedUtc));
+                }
+            }
+        });
+
+        if (token.IsCancellationRequested || toCheck.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            // 跨会话已索引文件跳过：先查库，文件大小与修改时间一致且已有采样指纹的条目直接回填，不二次索引。
+            var existingItems = await _mediaItems
+                .GetByPathsAsync([.. toCheck.Select(entry => entry.Path)], token)
+                .ConfigureAwait(false);
+            var existingByPath = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var item in existingItems)
+            {
+                existingByPath[item.Path] = item;
+            }
+
+            var preIndexed = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
+            var pendingPaths = new List<string>();
+
+            foreach (var (path, fileSize, modifiedUtc) in toCheck)
+            {
+                if (existingByPath.TryGetValue(path, out var item)
+                    && !string.IsNullOrWhiteSpace(item.QuickHash)
+                    && item.FileSize == fileSize
+                    && item.ModifiedUtc == modifiedUtc)
+                {
+                    preIndexed[path] = item;
+                }
+                else
+                {
+                    pendingPaths.Add(path);
+                }
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (preIndexed.Count > 0)
+            {
+                await BackfillFolderIndexedAsync(
+                    sequence, generation, preIndexed, restoreStatus: pendingPaths.Count == 0);
+            }
+
+            if (pendingPaths.Count == 0 || token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var alreadyDone = windowAlreadyIndexed + preIndexed.Count;
+
+            await _dispatcherQueue.EnqueueAsync(() =>
+            {
+                if (sequence == _loadSequence && generation == _folderIndexGeneration)
+                {
+                    StatusText = $"正在索引当前列表（{alreadyDone}/{windowTotal}）…";
+                }
+            });
+
+            var progress = new InlineProgress<IndexingProgress>(p =>
+            {
+                var completed = alreadyDone + Math.Min(p.ProcessedCount, pendingPaths.Count);
+                _dispatcherQueue.TryEnqueue(() =>
+                {
+                    if (sequence == _loadSequence && generation == _folderIndexGeneration)
+                    {
+                        StatusText = $"正在索引当前列表（{completed}/{windowTotal}）…";
+                    }
+                });
+            });
+
+            var result = await _folderLazyIndex
+                .IndexPathsAsync(pendingPaths, progress, token)
+                .ConfigureAwait(false);
+
+            await BackfillFolderIndexedAsync(sequence, generation, result);
+        }
+        catch (OperationCanceledException)
+        {
+            // 切换视图或窗口推进：取消属于预期，旧任务静默退出。
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            // 窗口索引是后台旁路任务：失败时列表仍可浏览（临时条目照常显示），下次浏览窗口重试。
+        }
+    }
+
+    /// <summary>把已索引/入库结果写回缓存并回填当前显示的条目（UI 线程）。</summary>
+    /// <param name="sequence">加载代数。</param>
+    /// <param name="generation">窗口索引代次。</param>
+    /// <param name="result">路径到已入库条目的映射。</param>
+    /// <param name="restoreStatus">是否在回填后把状态文本恢复为条目总数；预筛后仍需继续索引时保持索引进度文案。</param>
+    private async Task BackfillFolderIndexedAsync(
+        int sequence,
+        int generation,
+        IReadOnlyDictionary<string, MediaItem> result,
+        bool restoreStatus = true)
+    {
+        await _dispatcherQueue.EnqueueAsync(() =>
+        {
+            if (sequence != _loadSequence || generation != _folderIndexGeneration)
+            {
+                return;
+            }
+
+            foreach (var (path, item) in result)
+            {
+                _folderIndexed[path] = item;
+                _folderIndexedPaths.Add(path);
+            }
+
+            foreach (var vm in Items)
+            {
+                if (!_folderIndexed.TryGetValue(vm.Item.Path, out var indexed))
+                {
+                    continue;
+                }
+
+                if (indexed.FileSize == vm.Item.FileSize && indexed.ModifiedUtc == vm.Item.ModifiedUtc)
+                {
+                    vm.SetIndexedItem(indexed);
+                }
+            }
+
+            if (restoreStatus)
+            {
+                StatusText = $"共 {_folderOrdered.Count} 项";
+            }
+        });
+    }
+
+    /// <summary>删除/移除记录后从文件夹清单同步移除（UI 线程调用），并修正已加载计数与统计。</summary>
+    /// <param name="removedPaths">已从界面移除的文件路径。</param>
+    private void RemoveFolderEntriesCore(List<string> removedPaths)
+    {
+        if (removedPaths.Count == 0)
+        {
+            return;
+        }
+
+        var removed = new HashSet<string>(removedPaths, StringComparer.OrdinalIgnoreCase);
+        _folderFiles.RemoveAll(item => removed.Contains(item.Path));
+        _folderOrdered.RemoveAll(item => removed.Contains(item.Path));
+
+        foreach (var path in removedPaths)
+        {
+            _folderIndexed.Remove(path);
+            _folderIndexedPaths.Remove(path);
+        }
+
+        _folderLoadedCount = Math.Max(0, _folderLoadedCount - removedPaths.Count);
+        HasMore = _folderLoadedCount < _folderOrdered.Count;
+        RefreshFolderStatisticsCore();
+    }
+
+    /// <summary>同步执行回调的进度上报器，不依赖 SynchronizationContext。</summary>
+    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
+    }
+
+    /// <summary>等待后台旁路任务并吞掉取消/异常，避免首屏预取与缩略图任务的未观察异常。</summary>
+    private static async Task RunBackgroundAsync(Task task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // 首屏尺寸预取/缩略图属旁路任务：切换视图取消、单条 IO 失败均不影响列表展示。
         }
     }
 
@@ -949,6 +1685,19 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     {
         try
         {
+            if (_directoryPath is not null && !_onlyFavorites)
+            {
+                await _dispatcherQueue.EnqueueAsync(() =>
+                {
+                    if (sequence == _loadSequence)
+                    {
+                        RefreshFolderStatisticsCore();
+                    }
+                });
+
+                return;
+            }
+
             var photoCountTask = _kindFilter is MediaKind.Video
                 ? Task.FromResult(0)
                 : CountAsyncForKind(MediaKind.Image);
@@ -995,6 +1744,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _thumbnails.ThumbnailEvicted -= OnThumbnailEvicted;
+        _folderIndexCts?.Cancel();
         _scheduler.Dispose();
         _deleteCts?.Dispose();
         _deleteCts = null;

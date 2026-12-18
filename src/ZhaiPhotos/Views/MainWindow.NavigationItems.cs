@@ -1,7 +1,7 @@
 /**
  * 主窗口代码后置——导航项列表与扫描源操作（partial）。
  * 职责：左栏「图库 / 分类 / 收藏夹」动态子项的重建与选中恢复、扫描源右键菜单
- *      （创建 / 重命名 / 索引目录 / 放映 / 资源管理器 / 移除 / 删除）、Ctrl+I 添加媒体文件夹、
+ *      （创建 / 重命名 / 放映 / 资源管理器 / 移除 / 删除）、Ctrl+I 添加媒体文件夹、
  *      扫描源目录可用性刷新（窗口激活时复查，失效项灰显禁用并换错误徽章），
  *      以及扫描源下子目录树的后台枚举与补挂（折叠状态下先行填充，展开即见下级目录）。
  * 复用约定：目录存在性判定统一经 ApplyFolderAvailability 应用到子项，重建与刷新两条路径共用；
@@ -77,20 +77,17 @@ public sealed partial class MainWindow
     /// <summary>图库子目录树的构建代次：每次重建扫描源项自增，晚到的旧结果据此整体丢弃。</summary>
     private int _subFolderBuildGeneration;
 
-    /// <summary>创建文件夹子项的右键菜单：创建 / 重命名 / 索引目录 / 放映 / 打开 + 移除 / 删除。</summary>
+    /// <summary>创建文件夹子项的右键菜单：创建 / 重命名 / 放映 / 打开 + 移除 / 删除。</summary>
     /// <param name="folder">菜单操作的目标扫描源。</param>
     /// <returns>独立构建的菜单实例；可重复弹出的菜单必须每次新建，共享实例会抛异常。</returns>
     private MenuFlyout CreateFolderContextMenu(LibraryFolderRow folder)
     {
         var menu = new MenuFlyout();
-        menu.Opening += OnFolderMenuOpening;
 
         menu.Items.Add(CreateFolderMenuItem(
             "创建文件夹", new FontIcon { Glyph = "\uE8F4" }, folder, OnCreateSubFolderClick));
         menu.Items.Add(CreateFolderMenuItem(
             "重命名", new SymbolIcon(Symbol.Rename), folder, OnRenameFolderClick));
-        menu.Items.Add(CreateFolderMenuItem(
-            "索引目录", new FontIcon { Glyph = "\uE72C" }, folder, OnReindexDirectoryClick));
         menu.Items.Add(CreateFolderMenuItem(
             "开始幻灯片放映", new FontIcon { Glyph = SlideShowGlyph }, folder, OnSlideShowFolderClick));
         menu.Items.Add(CreateFolderMenuItem(
@@ -138,24 +135,6 @@ public sealed partial class MainWindow
         return item;
     }
 
-    /// <summary>菜单打开时按索引状态刷新可用性：扫描期间除只读浏览外全部禁用，避免磁盘与索引操作并发。</summary>
-    private void OnFolderMenuOpening(object? sender, object e)
-    {
-        if (sender is not MenuFlyout menu)
-        {
-            return;
-        }
-
-        foreach (var entry in menu.Items)
-        {
-            if (entry is MenuFlyoutItem { Tag: LibraryFolderRow } item
-                && item.Name != OpenInExplorerItemName)
-            {
-                item.IsEnabled = !_settings.IsIndexing;
-            }
-        }
-    }
-
     /// <summary>右键菜单「创建文件夹」：输入名称后在目标文件夹下创建子文件夹。</summary>
     private async void OnCreateSubFolderClick(object sender, RoutedEventArgs e)
     {
@@ -186,18 +165,6 @@ public sealed partial class MainWindow
         {
             await _settings.RenameFolderCommand.ExecuteAsync((row, name));
         }
-    }
-
-    /// <summary>右键菜单「索引目录」：仅重建该扫描源的索引，不触发其它扫描源。</summary>
-    private async void OnReindexDirectoryClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not MenuFlyoutItem { Tag: LibraryFolderRow row })
-        {
-            return;
-        }
-
-        await _settings.ReindexFolderCommand.ExecuteAsync(row);
-        await _gallery.ReloadCommand.ExecuteAsync(null);
     }
 
     /// <summary>右键菜单「开始幻灯片放映」：切到该文件夹并从第一项开始放映。</summary>

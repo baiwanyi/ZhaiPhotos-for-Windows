@@ -36,8 +36,8 @@
                              「满块灰 → 中间一条图」的形状跳变。
                              骨架为静态半透明。 -->
                         <Border x:Name="SkeletonLayer"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
                                 Background="{ThemeResource ZhaiPhotosSkeletonBrush}"
                                 CornerRadius="4"/>
 

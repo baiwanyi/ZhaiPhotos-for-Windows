@@ -163,58 +163,46 @@ public sealed partial class GalleryViewModel
         }
     }
 
-    /// <summary>并发预取条目尺寸，使布局在缩略图解码完成前就按真实宽高比排列。</summary>
-    /// <param name="items">待预取的条目。</param>
-    /// <param name="cancellationToken">代数级取消令牌；切换视图后旧预取立即停止。</param>
-    /// <param name="sequence">发起时的加载代数；写回前复核，过期请求跳过整块写回
-    /// （宽高比通知会驱动全量重排，过期写回纯属 UI 线程浪费）。</param>
-    private async Task PrefetchDimensionsAsync(
-        IReadOnlyList<MediaItemViewModel> items,
-        int sequence,
+    /// <summary>并发探测条目缺失的显示尺寸（只读文件头，命中内存缓存直接返回）；用于首屏骨架按真实等高比例呈现。</summary>
+    /// <param name="items">待探测的条目；已有宽高的跳过。</param>
+    /// <param name="cancellationToken">代数级取消令牌；切换视图后旧探测立即停止。</param>
+    /// <returns>路径到 (宽, 高) 的映射；探测失败的条目不出现在结果中。</returns>
+    private async Task<IReadOnlyDictionary<string, (int Width, int Height)>> ProbeMissingDimensionsAsync(
+        IEnumerable<MediaItem> items,
         CancellationToken cancellationToken)
     {
-        var results = new ConcurrentBag<(MediaItemViewModel Item, int Width, int Height)>();
+        var paths = items
+            .Where(item => item.Width is null && item.Height is null)
+            .Select(item => item.Path)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var results = new ConcurrentDictionary<string, (int Width, int Height)>(StringComparer.OrdinalIgnoreCase);
 
-        // 探测与属性读取都不触碰 DependencyObject，可在线程池并行；只写回 UI 线程。
+        if (paths.Count == 0)
+        {
+            return results;
+        }
+
+        // 探测与属性读取都不触碰 DependencyObject，可在线程池并行。
         await Parallel.ForEachAsync(
-            items,
+            paths,
             new ParallelOptions
             {
                 MaxDegreeOfParallelism = DimensionPrefetchConcurrency,
                 CancellationToken = cancellationToken
             },
-            async (item, token) =>
+            async (path, token) =>
             {
-                var size = await _thumbnails.GetDimensionsAsync(item.Item.Path, token);
+                var size = await _thumbnails.GetDimensionsAsync(path, token).ConfigureAwait(false);
 
-                if (size is not null)
+                if (size is { } value)
                 {
-                    results.Add((item, size.Value.Width, size.Value.Height));
+                    results[path] = value;
                 }
-            });
+            }).ConfigureAwait(false);
 
-        if (results.IsEmpty)
-        {
-            return;
-        }
-
-        // 一次性写回：AspectRatio 变更会触发布局面板重测，逐条 await 会让 UI 线程切换成为瓶颈。
-        // 写回前复核代数：探测耗时 1~3 秒，期间切走时过期写回只会白白驱动一轮全量重排。
-        await _dispatcherQueue.EnqueueAsync(() =>
-        {
-            if (sequence != _loadSequence)
-            {
-                return;
-            }
-
-            foreach (var (item, width, height) in results)
-            {
-                item.SetDimensions(width, height);
-            }
-
-            // 虚拟化布局无条目 INPC 订阅机制，行几何表由订阅方据此重建。
-            AspectRatiosApplied?.Invoke(this, EventArgs.Empty);
-        });
+        return results;
     }
 
     /// <summary>为重置路径的首屏分批加载缩略图：首屏批同步等待保撤层时序，余量交调度器。</summary>
