@@ -17,7 +17,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
-using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.Views;
 
@@ -149,7 +148,6 @@ public sealed partial class MainWindow
 
         _isStartupOverlayDismissed = true;
         _startupOverlayTimer.Stop();
-        StartupTrace.Mark("overlay.dismiss.begin", $"{StartupOverlay.Visibility} {StartupOverlay.ActualWidth:F0}x{StartupOverlay.ActualHeight:F0}");
 
         var fade = new DoubleAnimation
         {
@@ -170,7 +168,6 @@ public sealed partial class MainWindow
         _startupOverlayFade.Completed += (_, _) =>
         {
             StartupOverlay.Visibility = Visibility.Collapsed;
-            StartupTrace.Mark("overlay.dismiss.end");
         };
         _startupOverlayFade.Begin();
 

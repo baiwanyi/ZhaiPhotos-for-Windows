@@ -23,7 +23,6 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ZhaiPhotos.Controls;
 using ZhaiPhotos.Core.Models;
-using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.ViewModels;
 
@@ -32,9 +31,6 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 {
     /// <summary>升级加载的容差：目标边长须比已加载边长大出该比例才重新解码。</summary>
     private const double UpgradeTolerance = 1.12;
-
-    /// <summary>首个缩略图上屏的计时标记只记一次。</summary>
-    private static int _firstThumbnailTraced;
 
     /// <summary>显示尺寸容差（逻辑像素）：布局抖动在该幅度内视为不变。</summary>
     private const double DisplaySizeTolerance = 1.0;
@@ -322,11 +318,6 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         }
 
         ThumbnailState = ThumbnailLoadState.Loaded;
-
-        if (Interlocked.Exchange(ref _firstThumbnailTraced, 1) == 0)
-        {
-            StartupTrace.Mark("thumbnail.first");
-        }
 
         // 首帧布局尚未回写显示尺寸，到位后由此补一次升级加载；
         // 当前尺寸是否已满足由 EnsureThumbnailAsync 统一判断。

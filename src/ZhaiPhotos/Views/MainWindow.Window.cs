@@ -37,7 +37,6 @@ public sealed partial class MainWindow
 
     private void OnRootGridLoaded(object sender, RoutedEventArgs e)
     {
-        StartupTrace.Mark("RootGrid.loaded.begin", $"visible={AppWindow.IsVisible}");
         _isRootGridLoaded = true;
 
         // 根布局加载后把焦点移到导航栏，避免搜索框一启动就获得焦点并显示输入光标。
@@ -51,7 +50,6 @@ public sealed partial class MainWindow
         TryStartPostStartupMaintenance();
         DismissStartupOverlayWhenIdle();
         ScheduleStartupInitializationAfterFirstFrame();
-        StartupTrace.Mark("RootGrid.loaded.end");
     }
 
     /// <summary>首屏列表呈现且根布局加载完成后，启动备份同步与旧备份清理，错开启动查询与缩略图解码高峰。</summary>
@@ -63,7 +61,6 @@ public sealed partial class MainWindow
         }
 
         _isPostStartupMaintenanceStarted = true;
-        StartupTrace.Mark("MainWindow.post-startup-maintenance");
 
         // 首屏后校准磁盘缓存账本并刷新收藏键豁免快照：账本先按会话增量维护，
         // 此处后台扫描既有总量，超限时才驱逐；收藏快照就绪前驱逐保守跳过。

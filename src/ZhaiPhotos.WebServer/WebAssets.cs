@@ -11,7 +11,6 @@
 
 #if DEBUG
 using System.Collections.Frozen;
-using System.Diagnostics;
 #endif
 
 using ZhaiPhotos.WebServer.Http;
@@ -164,7 +163,6 @@ public static class WebAssets
 
         if (directory is null)
         {
-            Debug.WriteLine($"[WebAssets] 未探测到 Web\\dist，回落到嵌入资源（{DevelopmentDirectoryVariable}={value}）。");
             return null;
         }
 
@@ -174,7 +172,6 @@ public static class WebAssets
 
             if (Directory.Exists(fullPath))
             {
-                Debug.WriteLine($"[WebAssets] 开发期热读目录：{fullPath}");
                 return fullPath;
             }
         }
@@ -183,7 +180,6 @@ public static class WebAssets
             // 非法路径属于开发期配置错误，回落即可，不得影响页面可用性。
         }
 
-        Debug.WriteLine($"[WebAssets] 目录不存在：{directory}，回落到嵌入资源。");
         return null;
     }
 

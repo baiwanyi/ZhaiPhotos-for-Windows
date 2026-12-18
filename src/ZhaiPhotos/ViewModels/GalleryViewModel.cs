@@ -20,7 +20,6 @@ using Microsoft.UI.Xaml.Controls;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.Core.Services;
-using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
@@ -678,7 +677,6 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
     private async Task ExecuteLoadAsync(bool reset, bool relist = true)
     {
-        StartupTrace.Mark("Gallery.load.begin", reset ? "reset" : "more");
 
         // 不以 IsLoading 提前返回：快速切换文件夹时旧加载往往仍在途（尺寸预取与缩略图解码耗时），
         // 吞掉新请求会表现为「点了没反应」的卡顿。改为最新请求胜出——旧任务在各阶段检查代数后放弃。
@@ -823,8 +821,6 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 sourceItems = [.. page.Select(item => (item, false))];
             }
 
-            StartupTrace.Mark("Gallery.page-queried", $"{pageCount} 条");
-
             // 缺失宽高不在首屏呈现前阻塞：先按库内已有尺寸构造并呈现列表/骨架屏，
             // 再由后台补探测（只读文件头，已有宽高/内存缓存命中跳过），结果分批回填当前页比例。
             // 收藏内容固定不索引；只探测本地文件仍在且宽高确实缺失的条目，缺失收藏不探测。
@@ -923,7 +919,6 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 // 被瘦身条目的重解改由页面按视口窗口经 RestoreEvictedInWindowAsync 驱动。
                 pending = added;
             });
-            StartupTrace.Mark("Gallery.items-replaced", $"{pageVms.Count} 条");
 
             if (sequence != _loadSequence)
             {
@@ -946,7 +941,6 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 _ = RunBackgroundAsync(BackfillProbedDimensionsAsync(probeSource, sequence, prefetchToken));
             }
 
-            StartupTrace.Mark("Gallery.background-dispatched");
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
         {

@@ -11,7 +11,6 @@
 
 using System.Collections.Concurrent;
 using ZhaiPhotos.Core.Models;
-using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
@@ -212,7 +211,6 @@ public sealed partial class GalleryViewModel
         CancellationToken cancellationToken)
     {
         var dimensions = await ProbeMissingDimensionsAsync(sources, cancellationToken).ConfigureAwait(false);
-        StartupTrace.Mark("Gallery.dimensions-probed", $"{dimensions.Count} 条");
 
         if (dimensions.Count == 0 || sequence != _loadSequence)
         {
@@ -256,11 +254,8 @@ public sealed partial class GalleryViewModel
             return;
         }
 
-        StartupTrace.Mark("Gallery.thumbnail-first-screen.begin", $"{pending.Count} 条");
-
         // 首屏优先：虚拟化下可见约 40 条，先保证首屏出图。
         await SubmitThumbnailBatchesAsync(pending.Take(FirstScreenSubmitCount).ToList(), sequence);
-        StartupTrace.Mark("Gallery.thumbnail-first-screen.done");
 
         if (pending.Count <= FirstScreenSubmitCount || sequence != _loadSequence)
         {

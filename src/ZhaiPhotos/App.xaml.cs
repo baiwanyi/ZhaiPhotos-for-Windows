@@ -75,9 +75,7 @@ public partial class App : Application
     /// <summary>初始化应用程序对象、构建依赖注入容器并完成数据目录与数据库初始化。</summary>
     public App()
     {
-        StartupTrace.Mark("App.ctor.begin");
         InitializeComponent();
-        StartupTrace.Mark("App.ctor.resources");
         UnhandledException += OnUnhandledException;
 
         _mainInstance = AppInstance.FindOrRegisterForKey(SingleInstanceKey);
@@ -85,7 +83,6 @@ public partial class App : Application
         // 非主实例：不建库也不建容器，由 OnLaunched 把激活转交主实例后退出。
         if (!_mainInstance.IsCurrent)
         {
-            StartupTrace.Mark("App.ctor.secondary-instance");
             return;
         }
 
@@ -98,8 +95,6 @@ public partial class App : Application
 
         _databaseInitializer = new SqliteDatabaseInitializer(AppPaths.DatabasePath);
         Services = ConfigureServices(_databaseInitializer.ConnectionString);
-        StartupTrace.Mark("App.ctor.services");
-        StartupTrace.Mark("App.ctor.end");
     }
 
     /// <summary>确保数据库完成初始化并启动旧收藏迁移；重复调用复用同一任务。</summary>
@@ -109,7 +104,6 @@ public partial class App : Application
         _databaseInitializationTask ??= Task.Run(() =>
         {
             _databaseInitializer!.Initialize();
-            StartupTrace.Mark("App.db-init");
 
             // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，改由后台线程推进，
             // 不阻塞窗口创建；收藏首屏加载前会等待本任务完成，避免读到迁移前的空收藏。
@@ -188,7 +182,6 @@ public partial class App : Application
 
         // 后续实例被重定向过来的激活在主实例里继续处理（例如再双击另一个文件）。
         _mainInstance.Activated += OnInstanceActivated;
-        StartupTrace.Mark("OnLaunched.begin");
 
         var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
 
@@ -202,7 +195,6 @@ public partial class App : Application
         if (activation.Kind != ExtendedActivationKind.Launch)
         {
             await Services.GetRequiredService<ISettingsService>().LoadAsync();
-            StartupTrace.Mark("App.settings-preloaded");
             IsSettingsPreloaded = true;
             var theme = Services.GetRequiredService<ISettingsService>().Current.Theme;
             ApplyButtonHoverBrushes(theme == AppTheme.Dark);
@@ -217,9 +209,7 @@ public partial class App : Application
             return;
         }
 
-        StartupTrace.Mark("OnLaunched.show-main-window.begin");
         await ShowMainWindowAsync();
-        StartupTrace.Mark("OnLaunched.show-main-window.end");
 
         // 处理本次启动的激活参数：双击关联文件时为文件激活，直接打开该文件。
         HandleActivation(activation);
@@ -234,7 +224,6 @@ public partial class App : Application
         }
 
         _window = Services.GetRequiredService<MainWindow>();
-        StartupTrace.Mark("MainWindow.resolved");
 
         // 同一同步块内立即登记：主窗口的启动遮罩此时已装配，而外壳装配（InitializeAsync）
         // 仍在异步推进，登记必然早于它的任何续体，杜绝「外壳先就绪导致遮罩提前淡出」的竞态。
@@ -248,7 +237,6 @@ public partial class App : Application
         }
 
         _window.Activate();
-        StartupTrace.Mark("MainWindow.activate");
 
         if (_hasPendingFileActivation)
         {

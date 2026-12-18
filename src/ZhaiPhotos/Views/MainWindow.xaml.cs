@@ -76,7 +76,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         Func<ShortPage> shortPageFactory)
     {
         ArgumentNullException.ThrowIfNull(shell);
-        StartupTrace.Mark("MainWindow.ctor.begin");
         ArgumentNullException.ThrowIfNull(gallery);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(viewer);
@@ -106,7 +105,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _viewer.SlideShowHandoffRequested += OnViewerSlideShowHandoffRequested;
 
         InitializeComponent();
-        StartupTrace.Mark("MainWindow.ctor.xaml", $"visible={AppWindow.IsVisible}");
 
         // 标题栏延伸进客户区：顶部拖拽区由系统管理，交互控件经 Passthrough 放行指针事件。
         // 系统标题栏按钮默认高度为 32 DIP，须切换为 Tall（48 DIP）才能与 48 高的标题栏行对齐。
@@ -178,7 +176,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         // 启动初始化推迟到窗口首个渲染帧之后（见 OnRootGridLoaded 与 MainWindow.Startup.cs）：
         // 先让遮罩完成首帧呈现，再在遮罩下加载首屏，避免加载工作抢在窗口出现前占满 UI 线程。
-        StartupTrace.Mark("MainWindow.ctor.end", $"visible={AppWindow.IsVisible}");
     }
 
     /// <inheritdoc />
@@ -235,7 +232,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             // 普通启动的数据库初始化与设置读取都推迟到首帧遮罩呈现后：首帧只负责显示 Logo，
             // 数据库迁移、读设置、切换主题与加载首屏都在遮罩覆盖下完成。
             await App.EnsureDatabaseInitializedAsync();
-            StartupTrace.Mark("MainWindow.db-ready");
 
             if (App.IsSettingsPreloaded)
             {
@@ -256,7 +252,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             if (!_isStartupServicesDeferred && !_hasPendingFileActivation)
             {
                 await LoadInitialGalleryAsync();
-                StartupTrace.Mark("MainWindow.gallery-reloaded");
                 ScheduleSettingsLoadAfterFirstScreen();
             }
         }
@@ -267,7 +262,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         // 外壳装配收场（含上面的失败路径）：没有待处理的文件激活时结束启动遮罩；
         // 有文件激活时由打开媒体的链路负责，此处提前淡出会让用户看到尚未就绪的窗口。
-        StartupTrace.Mark("MainWindow.initialize-end");
         DismissStartupOverlayWhenIdle();
 
         // 局域网共享不跨会话恢复：复位上次未正常退出残留的开启状态，
@@ -310,7 +304,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             _galleryPage.Owner = this;
             _galleryPage.ApplyViewMode(_shell.Settings.ViewMode);
             _galleryPage.ApplyThumbnailSize();
-            StartupTrace.Mark("GalleryPage.resolved");
         }
 
         return _galleryPage;
@@ -324,7 +317,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         {
             _settingsPage = _settingsPageFactory();
             _settingsPage.Owner = this;
-            StartupTrace.Mark("SettingsPage.resolved");
         }
 
         return _settingsPage;
@@ -338,7 +330,6 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         {
             _shortPage = _shortPageFactory();
             _shortPage.ViewModel.ApplySettings(_shell.Settings);
-            StartupTrace.Mark("ShortPage.resolved");
         }
 
         return _shortPage;
@@ -387,13 +378,9 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         try
         {
             await _favoriteGroups.LoadAsync();
-            StartupTrace.Mark("MainWindow.favorite-groups-loaded");
             await _settings.LoadFoldersAsync();
-            StartupTrace.Mark("MainWindow.folders-loaded");
             await _settings.RefreshIdentityStatusAsync();
-            StartupTrace.Mark("MainWindow.identity-refreshed");
             await _settings.RefreshActiveSessionsAsync();
-            StartupTrace.Mark("MainWindow.sessions-refreshed");
         }
         catch (Exception ex)
         {

@@ -21,7 +21,6 @@
 using System.IO;
 using System.Security.Cryptography;
 using ZhaiPhotos.Core.Models;
-using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.Core.Services;
 
@@ -256,7 +255,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
     /// <summary>首次写入时扫描目录得到实际占用；不在启动时调用，避免阻塞首屏。</summary>
     private long ScanTotalBytes()
     {
-        StartupTrace.Mark("DiskCache.scan.begin");
 
         try
         {
@@ -269,13 +267,11 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
             var total = Directory
                 .EnumerateFiles(_directory, "*.px", options)
                 .Sum(file => FileExistsLength(file));
-            StartupTrace.Mark("DiskCache.scan.end", $"{total / (1024 * 1024)} MB");
 
             return total;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            StartupTrace.Mark("DiskCache.scan.failed");
             return 0;
         }
     }
@@ -421,7 +417,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
                 _ledgerCalibrated = true;
             }
 
-            StartupTrace.Mark("DiskCache.calibrated", $"{_totalBytes / (1024 * 1024)} MB");
         }
         finally
         {
@@ -500,7 +495,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
         }
 
         var target = (long)(_capacityBytes * EvictionTargetRatio);
-        StartupTrace.Mark("DiskCache.evict.begin", $"{_totalBytes / (1024 * 1024)} MB");
         var pinnedPaths = BuildPinnedPaths(GetPinnedKeys());
 
         FileInfo[] candidates;
@@ -523,8 +517,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
         {
             return;
         }
-
-        StartupTrace.Mark("DiskCache.evict.enumerated", $"{candidates.Length} 个文件");
 
         foreach (var candidate in candidates)
         {
@@ -568,7 +560,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
             }
         }
 
-        StartupTrace.Mark("DiskCache.evict.end", $"{_totalBytes / (1024 * 1024)} MB");
     }
 
     /// <summary>取当前收藏豁免键快照：不查库、不阻塞；由 RefreshPinnedKeysAsync 在后台刷新。</summary>

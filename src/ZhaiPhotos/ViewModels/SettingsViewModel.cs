@@ -379,7 +379,6 @@ public sealed partial class SettingsViewModel : ObservableObject
     public async Task LoadFoldersAsync()
     {
         var folders = await _libraryFolders.GetAllAsync();
-        StartupTrace.Mark("Settings.folders-queried", $"{folders.Count} 个");
 
         // GetAllAsync 内部使用 ConfigureAwait(false)，切回 UI 线程后再改绑定集合。
         await _dispatcherQueue.EnqueueAsync(() =>
@@ -394,7 +393,6 @@ public sealed partial class SettingsViewModel : ObservableObject
             FolderCountText = Folders.Count == 0
                 ? "尚未添加文件夹"
                 : $"共 {Folders.Count} 个文件夹";
-            StartupTrace.Mark("Settings.folders-applied");
         });
     }
 
@@ -406,7 +404,6 @@ public sealed partial class SettingsViewModel : ObservableObject
         await _dispatcherQueue.EnqueueAsync(() =>
         {
             IdentityStatusText = statusText;
-            StartupTrace.Mark("Settings.identity-applied");
         }).ConfigureAwait(false);
     }
 
