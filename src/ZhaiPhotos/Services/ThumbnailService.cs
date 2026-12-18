@@ -31,12 +31,15 @@
 
 using System.Collections.Concurrent;
 using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Win32.SafeHandles;
 using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.Core.Services;
+using ZhaiPhotos.Core.Utilities;
 using Windows.Foundation;
 using Windows.Graphics.Imaging;
 using Windows.Media.Editing;
@@ -143,8 +146,122 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
     /// <summary>
     /// 并发解码上限。重采样与编码是 CPU 密集操作，并发过高既会与磁盘 IO 争抢，
     /// 也会让上百个续体排队回 UI 线程，表现为缩略图迟迟不出现。
+    /// 机械盘上随机读寻道成本高，压低并发避免多请求互相拖慢；SSD 保持 CPU 推导上限。
     /// </summary>
-    private static readonly int DecodeConcurrency = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
+    private static readonly int DecodeConcurrency = ResolveDecodeConcurrency();
+
+    /// <summary>按 CPU 核数与磁盘寻道特性推导解码并发上限（纯函数，供测试锁定映射）。</summary>
+    /// <param name="processorCount">逻辑处理器数。</param>
+    /// <param name="incursSeekPenalty">缓存/媒体所在卷是否为需寻道的旋转介质。</param>
+    /// <returns>解码并发上限。</returns>
+    internal static int CalculateDecodeConcurrency(int processorCount, bool incursSeekPenalty)
+    {
+        var cpuLimit = Math.Clamp(processorCount / 2, 2, 8);
+        return incursSeekPenalty ? Math.Min(cpuLimit, 2) : cpuLimit;
+    }
+
+    /// <summary>读取缓存目录所在卷的寻道惩罚特性并推导解码并发上限。</summary>
+    private static int ResolveDecodeConcurrency()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return CalculateDecodeConcurrency(Environment.ProcessorCount, incursSeekPenalty: false);
+        }
+
+        var root = Path.GetPathRoot(AppPaths.ThumbnailCacheDirectory);
+        var letter = root is { Length: >= 1 } ? root[0] : '\0';
+
+        if (letter == '\0')
+        {
+            return CalculateDecodeConcurrency(Environment.ProcessorCount, incursSeekPenalty: false);
+        }
+
+        var incursSeekPenalty = QueryIncursSeekPenalty($"\\\\.\\{letter}:");
+        return CalculateDecodeConcurrency(Environment.ProcessorCount, incursSeekPenalty);
+    }
+
+    /// <summary>通过存储属性查询指定卷是否具有寻道惩罚（机械盘为 true）；查询失败视为无寻道惩罚。</summary>
+    /// <param name="volumeDevicePath">卷设备路径，形如 <c>\\.\C:</c>。</param>
+    private static bool QueryIncursSeekPenalty(string volumeDevicePath)
+    {
+        using var handle = CreateFileW(
+            volumeDevicePath,
+            desiredAccess: 0,
+            shareMode: FileShare.Read | FileShare.Write,
+            securityAttributes: IntPtr.Zero,
+            creationDisposition: OpenExisting,
+            flagsAndAttributes: 0,
+            templateFile: IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            return false;
+        }
+
+        var query = new StoragePropertyQuery
+        {
+            PropertyId = StorageDeviceSeekPenaltyProperty,
+            QueryType = PropertyStandardQuery
+        };
+
+        if (!DeviceIoControl(
+                handle,
+                IoctlStorageQueryProperty,
+                ref query,
+                Marshal.SizeOf<StoragePropertyQuery>(),
+                out var descriptor,
+                Marshal.SizeOf<DeviceSeekPenaltyDescriptor>(),
+                out _,
+                IntPtr.Zero))
+        {
+            return false;
+        }
+
+        return descriptor.IncursSeekPenalty;
+    }
+
+    private const uint IoctlStorageQueryProperty = 0x002D1400;
+    private const int StorageDeviceSeekPenaltyProperty = 7;
+    private const int PropertyStandardQuery = 0;
+    private const uint OpenExisting = 3;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string fileName,
+        uint desiredAccess,
+        FileShare shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle device,
+        uint ioControlCode,
+        ref StoragePropertyQuery inBuffer,
+        int inBufferSize,
+        out DeviceSeekPenaltyDescriptor outBuffer,
+        int outBufferSize,
+        out uint bytesReturned,
+        IntPtr overlapped);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StoragePropertyQuery
+    {
+        public int PropertyId;
+        public int QueryType;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceSeekPenaltyDescriptor
+    {
+        public uint Version;
+        public uint Size;
+        [MarshalAs(UnmanagedType.U1)]
+        public bool IncursSeekPenalty;
+    }
 
     /// <summary>
     /// 单条编码的超时上限。编码内部的文件 IO（打开/读取）无内建取消，文件被杀软锁定、

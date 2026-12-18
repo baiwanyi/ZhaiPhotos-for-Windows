@@ -16,6 +16,18 @@ namespace ZhaiPhotos.UI.Tests.Services;
 /// <summary>解码优先级闸门测试。</summary>
 public sealed class PriorityDecodeGateTests
 {
+    [Theory]
+    [InlineData(8, true, 2)]
+    [InlineData(16, true, 2)]
+    [InlineData(8, false, 4)]
+    [InlineData(16, false, 8)]
+    [InlineData(2, false, 2)]
+    public void CalculateDecodeConcurrency_按处理核数与寻道惩罚推导上限(
+        int processorCount, bool incursSeekPenalty, int expected)
+    {
+        Assert.Equal(expected, ThumbnailService.CalculateDecodeConcurrency(processorCount, incursSeekPenalty));
+    }
+
     [Fact]
     public async Task 满负荷时_高优先级请求先于普通请求准入()
     {

@@ -20,16 +20,12 @@ namespace ZhaiPhotos.ViewModels;
 public sealed partial class GalleryViewModel
 {
     /// <summary>首屏优先提交的条目数：约 1 屏可视条目（等高视图行高 192 时约 32 条）加余量。
-    /// 撤层（覆盖层消失）只等这批完成——机械盘首过全量解码时，该值直接决定切换目录的
-    /// 感知等待；余下条目由调度器按视口渐进补齐。</summary>
+    /// 首屏批只负责尽快填满视口，余下条目由调度器按视口渐进补齐。</summary>
     private const int FirstScreenSubmitCount = 40;
 
     /// <summary>缩略图提交批的批次大小：位图创建与视觉状态切换都在 UI 线程，批次越小
     /// 单次回调洪峰越短，批间让出后 UI 保持可交互（点击 / 滚动可随时插队）。</summary>
     private const int ThumbnailBatchSize = 10;
-
-    /// <summary>提交批之间的让出间隔：给输入与渲染留执行窗。</summary>
-    private static readonly TimeSpan ThumbnailBatchGap = TimeSpan.FromMilliseconds(40);
 
     /// <summary>整页缩略图解码的等待上限。单条编码已在服务层限时，此上限兜底「状态机
     /// 不被解码拖死」：超时后加载流程照常收口（LOADTOTAL/撤 loading），未完成的解码
@@ -301,12 +297,11 @@ public sealed partial class GalleryViewModel
                 }
             });
 
-            // 批间让出 UI 线程：间隔内输入事件与渲染可插队，
-            // 把「UI 被连续钉死数秒」化为「平滑渐进」。最后一批之后无需再等——
-            // 后面直接进 WhenAll，多等一个间隔只是把撤层推迟 40ms。
+            // 批间让出一拍：给输入与渲染留执行窗，不设固定毫秒等待，
+            // 避免首屏批在慢节拍上白白推迟后续批次与首张缩略图出现。
             if (offset + ThumbnailBatchSize < items.Count)
             {
-                await Task.Delay(ThumbnailBatchGap).ConfigureAwait(false);
+                await Task.Yield();
             }
         }
 
