@@ -3,8 +3,9 @@
  * 职责：维护排序/筛选/搜索状态并按条件分页加载媒体条目，管理集合替换与页头统计；
  *      删除链路（回收站 + 通知条）见 GalleryViewModel.Delete.cs，
  *      缩略图调度与尺寸预取管线见 GalleryViewModel.Thumbnails.cs。
- * 复用约定：数据访问全部经 IMediaItemRepository，禁止在此编写 SQL 或直接触碰文件系统；
- *          列表查询与页头统计共用 CurrentQuery，保证两处条件同源、数字与内容一致。
+ * 复用约定：数据访问全部经 IMediaItemRepository 与 IFavoriteRepository，禁止在此编写 SQL 或直接触碰文件系统；
+ *          收藏相关视图（收藏夹 / 分组 / 未分组）从独立收藏表查询，可返回索引缺失的收藏条目；
+ *          列表查询与页头统计共用同一组条件，保证两处条件同源、数字与内容一致。
  * 关键约束：分页为追加模式，切换筛选或搜索时必须先清空集合并把 Skip 归零，否则会串页；
  *          非随机排序翻页以已加载末条构造键集游标，删除收缩集合后游标天然落在新末条上；
  *          随机排序由固定 random_rank 游标分页，翻页自上一页末条之后推进。
@@ -18,6 +19,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Services;
 using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
@@ -42,6 +44,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
     private const long RandomRankModulus = 2147483647;
 
     private readonly IMediaItemRepository _mediaItems;
+    private readonly IFavoriteRepository _favorites;
     private readonly IFavoriteGroupRepository _favoriteGroups;
     private readonly IThumbnailService _thumbnails;
     private readonly IRecycleBinService _recycleBin;
@@ -143,17 +146,20 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
     public GalleryViewModel(
         IMediaItemRepository mediaItems,
+        IFavoriteRepository favorites,
         IFavoriteGroupRepository favoriteGroups,
         IThumbnailService thumbnails,
         IRecycleBinService recycleBin,
         IUiDispatcher? dispatcherQueue = null)
     {
         ArgumentNullException.ThrowIfNull(mediaItems);
+        ArgumentNullException.ThrowIfNull(favorites);
         ArgumentNullException.ThrowIfNull(favoriteGroups);
         ArgumentNullException.ThrowIfNull(thumbnails);
         ArgumentNullException.ThrowIfNull(recycleBin);
 
         _mediaItems = mediaItems;
+        _favorites = favorites;
         _favoriteGroups = favoriteGroups;
         _thumbnails = thumbnails;
         _recycleBin = recycleBin;
@@ -377,17 +383,20 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         }
 
         var target = !item.Item.IsFavorite;
-        var id = item.Id;
+        var hash = await EnsureContentHashAsync(item);
 
-        // 取消收藏即解除全部分组归属：分组是「收藏之下的再分类」，
-        // 收藏已取消却仍留在分组里，会让分组视图出现查不到的幽灵成员。
-        if (!target)
+        if (string.IsNullOrWhiteSpace(hash))
         {
-            await _favoriteGroups.ClearMembershipAsync([id]);
+            return;
         }
 
-        // SetFavoriteAsync 内部使用 ConfigureAwait(false)，集合修改须切回 UI 线程。
-        await _mediaItems.SetFavoriteAsync([id], target);
+        // 收藏身份为内容指纹：收藏写入独立收藏表，取消收藏同时解除全部分组归属。
+        if (!target)
+        {
+            await _favoriteGroups.ClearMembershipAsync([hash]);
+        }
+
+        await _favorites.SetFavoriteAsync([hash], target);
 
         await _dispatcherQueue.EnqueueAsync(() =>
         {
@@ -407,6 +416,10 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 Items.RemoveAt(index);
                 _scheduler.Remove(item);
                 JustifiedSelection.Remove(item);
+
+                // 收藏视图按偏移分页：取消收藏会同时删除收藏行，已加载计数须同步减一，
+                // 否则下一页从旧偏移继续取会跳过一条。
+                _loadedCount = Math.Max(0, _loadedCount - 1);
                 OnPropertyChanged(nameof(ItemCount));
                 _ = RefreshStatisticsAsync(_loadSequence);
                 return;
@@ -433,8 +446,14 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var ids = items.Select(i => i.Id).ToList();
-        await _favoriteGroups.SetMembershipAsync(groupId, ids, isMember);
+        var hashes = await EnsureContentHashesAsync(items);
+
+        if (hashes.Count == 0)
+        {
+            return;
+        }
+
+        await _favoriteGroups.SetMembershipAsync(groupId, hashes, isMember);
 
         // 移出分组不动收藏状态，条目显示无需回写。
         if (isMember)
@@ -452,10 +471,62 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var ids = items.Select(i => i.Id).ToList();
-        await _favoriteGroups.ClearMembershipAsync(ids);
-        await _mediaItems.SetFavoriteAsync(ids, true);
+        var hashes = await EnsureContentHashesAsync(items);
+
+        if (hashes.Count == 0)
+        {
+            return;
+        }
+
+        await _favoriteGroups.ClearMembershipAsync(hashes);
+        await _favorites.SetFavoriteAsync(hashes, true);
         await MarkSelectionFavoritedAsync(items);
+    }
+
+    /// <summary>批量确保条目具备全量内容指纹，返回去重后的指纹集合；无法读取的文件直接跳过。</summary>
+    private async Task<List<string>> EnsureContentHashesAsync(IReadOnlyList<MediaItemViewModel> items)
+    {
+        var hashes = new List<string>(items.Count);
+
+        foreach (var item in items)
+        {
+            var hash = await EnsureContentHashAsync(item);
+
+            if (!string.IsNullOrWhiteSpace(hash))
+            {
+                hashes.Add(hash);
+            }
+        }
+
+        return hashes.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>确保条目具备全量内容指纹：索引阶段未收藏的普通文件此处按需计算并写回索引与条目。</summary>
+    /// <param name="item">目标条目。</param>
+    /// <returns>全量内容指纹；文件不可读或计算失败时为 null。</returns>
+    private async Task<string?> EnsureContentHashAsync(MediaItemViewModel item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.ContentHash))
+        {
+            return item.ContentHash;
+        }
+
+        var path = item.Item.Path;
+        var (contentHash, quickHash) = await Task.Run(() =>
+        {
+            var full = MediaContentHasher.TryComputeHash(path);
+            var quick = string.IsNullOrWhiteSpace(full) ? null : MediaContentHasher.TryComputeQuickHash(path);
+            return (full, quick);
+        });
+
+        if (string.IsNullOrWhiteSpace(contentHash))
+        {
+            return null;
+        }
+
+        await _mediaItems.UpsertBatchAsync([item.Item with { ContentHash = contentHash, QuickHash = quickHash }]);
+        await _dispatcherQueue.EnqueueAsync(() => item.SetHashes(contentHash, quickHash));
+        return contentHash;
     }
 
     /// <summary>把选中条目的收藏态回写到界面；仓储内部 ConfigureAwait(false)，写 UI 须切回 UI 线程。</summary>
@@ -633,7 +704,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             // 后者在数十万条时每页都要全表 CASE 排序并丢弃前 N 行，翻得越深越慢；
             // 随机排序已由 random_rank 索引游标承担同样的职责。
             // 删除收缩集合后游标自动落在当前末条上，天然避免 OFFSET 的错位重复。
-            var keyset = _sortKey != MediaSortKey.Random && !reset && _items.Count > 0
+            var keyset = _sortKey != MediaSortKey.Random && !_onlyFavorites && !reset && _items.Count > 0
                 ? BuildKeysetCursor(_items[^1].Item)
                 : null;
 
@@ -647,14 +718,51 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 Keyset = keyset
             };
 
-            // QueryAsync 内部使用 ConfigureAwait(false)，await 之后当前线程已是线程池线程。
-            // ObservableCollection 与 BitmapImage 只能在 UI 线程操作，故必须切回 UI 线程。
-            var page = await _mediaItems.QueryAsync(query);
+            // 收藏视图从独立收藏表取数（含关联不到索引行的缺失条目），其余视图沿用索引查询。
+            // 仓储内部使用 ConfigureAwait(false)，await 之后当前线程已是线程池线程；
+            // ObservableCollection 与 BitmapImage 只能在 UI 线程操作，故条目创建放在此处、
+            // 集合写入与位图加载切回 UI 线程。
+            var pageVms = new List<MediaItemViewModel>();
+            var pageCount = 0;
+
+            if (_onlyFavorites)
+            {
+                var entries = await _favorites.QueryAsync(new FavoriteQuery
+                {
+                    Kind = _kindFilter,
+                    FavoriteGroupId = _favoriteGroupId,
+                    OnlyUngrouped = _onlyUngrouped,
+                    SearchText = string.IsNullOrWhiteSpace(_searchText) ? null : _searchText,
+                    SortKey = _sortKey,
+                    SortDirection = _sortDirection,
+                    RandomSeed = _randomSeed,
+                    Skip = reset ? 0 : _loadedCount,
+                    Take = PageSize
+                });
+
+                pageCount = entries.Count;
+
+                foreach (var entry in entries)
+                {
+                    pageVms.Add(new MediaItemViewModel(
+                        entry.Item, _thumbnails.LoadThumbnailAsyncCore, entry.IsMissing));
+                }
+            }
+            else
+            {
+                var page = await _mediaItems.QueryAsync(query);
+                pageCount = page.Count;
+
+                foreach (var item in page)
+                {
+                    pageVms.Add(new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore));
+                }
+            }
 
             List<MediaItemViewModel> pending = [];
 
             // 本页新建的条目：作为缩略图解码的提交来源。
-            var added = new List<MediaItemViewModel>(page.Count);
+            var added = new List<MediaItemViewModel>(pageCount);
 
             // 期间又来了新请求：本次结果作废，不触碰集合与加载状态。
             if (sequence != _loadSequence)
@@ -688,9 +796,8 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                     // 集合原地 Clear + Add：让 ItemsRepeater 走 CollectionChanged 路径，由框架
                     // 正确处理「先 Reset 清空旧元素、再 Add realize 新元素」，避免 ItemsSource
                     // 替换引发的 ItemsRepeater 复用残留（首格串内容 / 缩略图复用）。
-                    foreach (var item in page)
+                    foreach (var vm in pageVms)
                     {
-                        var vm = new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore);
                         added.Add(vm);
                     }
 
@@ -699,9 +806,8 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 }
                 else
                 {
-                    foreach (var item in page)
+                    foreach (var vm in pageVms)
                     {
-                        var vm = new MediaItemViewModel(item, _thumbnails.LoadThumbnailAsyncCore);
                         _items.Add(vm);
                         added.Add(vm);
                     }
@@ -710,14 +816,16 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                     // 不按索引做头部瘦身——解码量已由调度器收敛到视口，无「释放→重解」自激。
                 }
 
-                _loadedCount += page.Count;
-                HasMore = page.Count == PageSize;
+                _loadedCount += pageVms.Count;
+                HasMore = pageVms.Count == PageSize;
 
                 // 随机游标推进到本页末条之后：翻页自下一条继续，不重复不遗漏。
                 // 扫到尾部（count < PageSize）时 HasMore 归假，用户再点「随机」即重新洗牌。
-                if (_sortKey == MediaSortKey.Random
-                    && page.Count > 0
-                    && page[^1].RandomRank is { } lastRank)
+                // 收藏视图以偏移分页并保持内容指纹的稳定顺序，不参与随机游标推进。
+                if (!_onlyFavorites
+                    && _sortKey == MediaSortKey.Random
+                    && pageVms.Count > 0
+                    && pageVms[^1].Item.RandomRank is { } lastRank)
                 {
                     _randomCursor = lastRank + 1;
                 }
@@ -748,7 +856,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             // 否则每个条目都要先从方图跳到真实比例，整行跟着抖。
             // 只对索引里没有宽高的条目探测文件头：后台元数据回填完成之后这里为空集合，
             // 打开文件夹不产生任何文件 IO，转圈时长只剩一次 SQL 查询与缩略图解码。
-            var dimensionPending = pending.Where(i => i.NeedsDimensionProbe).ToList();
+            var dimensionPending = pending.Where(i => i.NeedsDimensionProbe && !i.IsLocalMissing).ToList();
 
             await PrefetchDimensionsAsync(dimensionPending, sequence, prefetchToken);
 
@@ -843,11 +951,11 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         {
             var photoCountTask = _kindFilter is MediaKind.Video
                 ? Task.FromResult(0)
-                : _mediaItems.CountByQueryAsync(CurrentQuery with { Kind = MediaKind.Image });
+                : CountAsyncForKind(MediaKind.Image);
 
             var videoCountTask = _kindFilter is MediaKind.Image
                 ? Task.FromResult(0)
-                : _mediaItems.CountByQueryAsync(CurrentQuery with { Kind = MediaKind.Video });
+                : CountAsyncForKind(MediaKind.Video);
 
             await Task.WhenAll(photoCountTask, videoCountTask).ConfigureAwait(false);
 
@@ -869,6 +977,18 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
             // 否则 fire-and-forget 的未观察异常会在终结线程上炸进程。
         }
     }
+
+    /// <summary>按当前视图口径统计指定类型的条目数：收藏视图走收藏仓储（含缺失条目），其余走索引仓储。</summary>
+    private Task<int> CountAsyncForKind(MediaKind kind) =>
+        _onlyFavorites
+            ? _favorites.CountByQueryAsync(new FavoriteQuery
+            {
+                Kind = kind,
+                FavoriteGroupId = _favoriteGroupId,
+                OnlyUngrouped = _onlyUngrouped,
+                SearchText = string.IsNullOrWhiteSpace(_searchText) ? null : _searchText
+            })
+            : _mediaItems.CountByQueryAsync(CurrentQuery with { Kind = kind });
 
     /// <inheritdoc />
     /// <remarks>仅释放删除用取消令牌与调度器；删除正常结束时已就地释放并置空，此处兜底应用退出场景。</remarks>

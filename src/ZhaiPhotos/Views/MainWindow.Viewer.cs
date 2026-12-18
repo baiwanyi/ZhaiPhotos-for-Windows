@@ -63,7 +63,17 @@ public sealed partial class MainWindow
     {
         ArgumentNullException.ThrowIfNull(item);
 
-        var items = _gallery.Items.Select(i => i.Item).ToList();
+        if (item.IsLocalMissing)
+        {
+            await ShowInfoDialogAsync("该收藏条目的本地文件已缺失，无法打开。");
+            return;
+        }
+
+        // 缺失收藏条目没有可打开的文件，不进入播放列表，避免切换上一张/下一张时落到缺失条目。
+        var items = _gallery.Items
+            .Where(i => !i.IsLocalMissing)
+            .Select(i => i.Item)
+            .ToList();
 
         if (item.Item.Kind == MediaKind.Video)
         {
@@ -110,7 +120,17 @@ public sealed partial class MainWindow
         ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(start);
 
-        var items = candidates.Select(i => i.Item).ToList();
+        // 缺失收藏条目没有可播放的文件，不进入放映候选；起点缺失时退回首张可播放条目。
+        var items = candidates
+            .Where(i => !i.IsLocalMissing)
+            .Select(i => i.Item)
+            .ToList();
+
+        if (items.Count == 0)
+        {
+            return;
+        }
+
         var settings = _settings.Settings;
 
         var window = _slideShowWindow;
@@ -131,7 +151,7 @@ public sealed partial class MainWindow
         viewModel.ApplySettings(settings);
         window.Page.BeginOpen();
 
-        await viewModel.LoadPlaylistAsync(items, start.Item);
+        await viewModel.LoadPlaylistAsync(items, start.IsLocalMissing ? items[0] : start.Item);
         viewModel.StartCommand.Execute(null);
     }
 

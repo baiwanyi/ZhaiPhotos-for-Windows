@@ -2,7 +2,8 @@
  * 用户数据备份文档模型（JSON 数据包）。
  * 职责：定义可跨机器迁移的用户数据载体——收藏与评分、收藏分组、分类与规则、条目分类归属、
  *      扫描源与音乐目录；不含媒体文件本身、界面偏好与任何凭据。
- * 复用约定：条目一律以文件路径（media_items.path，业务唯一键）为标识，分类与分组以名称互引——
+ * 复用约定：收藏与分组以内容指纹（media_items.content_hash）为标识，收藏同时携带展示快照；
+ *          分类与分组以名称互引，条目分类归属以文件路径为标识——
  *          数据库自增主键在换机或重建索引后必然变化，不可作为跨库标识；
  *          序列化沿用 System.Text.Json，枚举按名称存取以保证文件人类可读。
  * 关键约束：Format 与 FormatVersion 是导入的准入条件，必须先行校验；
@@ -17,21 +18,45 @@ public static class UserDataBackupFormat
     /// <summary>格式名；导入时须严格匹配。</summary>
     public const string Name = "zhaiphotos.userdata";
 
-    /// <summary>当前格式版本；导入拒绝高于本值的文件。</summary>
-    public const int CurrentVersion = 1;
+    /// <summary>当前格式版本；导入仅接受本版本（收藏已改为内容指纹标识）。</summary>
+    public const int CurrentVersion = 2;
 }
 
-/// <summary>带评分的收藏条目。</summary>
+/// <summary>收藏条目（内容指纹 + 展示快照 + 评分）。</summary>
 public sealed record BackupFavorite
 {
-    /// <summary>文件完整路径（业务唯一键）。</summary>
-    public string Path { get; init; } = string.Empty;
+    /// <summary>内容指纹（全文件 SHA-256），收藏的业务键。</summary>
+    public string ContentHash { get; init; } = string.Empty;
 
-    /// <summary>用户评分（0–5）。</summary>
+    /// <summary>快速采样指纹；用于重新索引新目录时预筛收藏候选，可为空。</summary>
+    public string? QuickHash { get; init; }
+
+    /// <summary>展示快照：文件名。</summary>
+    public string FileName { get; init; } = string.Empty;
+
+    /// <summary>展示快照：最后已知完整路径。</summary>
+    public string LastPath { get; init; } = string.Empty;
+
+    /// <summary>展示快照：媒体类型。</summary>
+    public MediaKind Kind { get; init; }
+
+    /// <summary>展示快照：文件大小（字节）。</summary>
+    public long FileSize { get; init; }
+
+    /// <summary>展示快照：像素宽度。</summary>
+    public int? Width { get; init; }
+
+    /// <summary>展示快照：像素高度。</summary>
+    public int? Height { get; init; }
+
+    /// <summary>展示快照：拍摄时间（UTC）。</summary>
+    public DateTimeOffset? TakenUtc { get; init; }
+
+    /// <summary>用户评分（0–5）；关联不到当前索引条目时保留但不生效。</summary>
     public int Rating { get; init; }
 }
 
-/// <summary>收藏分组及其成员路径。</summary>
+/// <summary>收藏分组及其成内容指纹集合。</summary>
 public sealed record BackupGroup
 {
     /// <summary>分组名称（唯一，合并时的业务键）。</summary>
@@ -43,7 +68,7 @@ public sealed record BackupGroup
     /// <summary>创建时间；保留原值以便还原展示顺序与时间信息。</summary>
     public DateTimeOffset? CreatedUtc { get; init; }
 
-    /// <summary>成员文件路径集合。</summary>
+    /// <summary>成员内容指纹集合。</summary>
     public IReadOnlyList<string> Items { get; init; } = [];
 }
 

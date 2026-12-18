@@ -26,6 +26,7 @@ public sealed class MediaIndexingServiceTests : IDisposable
     private readonly string _databasePath;
     private readonly SqliteDatabaseInitializer _initializer;
     private readonly SqliteMediaItemRepository _mediaItems;
+    private readonly SqliteFavoriteRepository _favorites;
     private readonly SqliteLibraryFolderRepository _libraryFolders;
 
     /// <summary>创建临时扫描目录与临时数据库。</summary>
@@ -39,6 +40,7 @@ public sealed class MediaIndexingServiceTests : IDisposable
         _initializer.Initialize();
 
         _mediaItems = new SqliteMediaItemRepository(_initializer.ConnectionString);
+        _favorites = new SqliteFavoriteRepository(_initializer.ConnectionString);
         _libraryFolders = new SqliteLibraryFolderRepository(_initializer.ConnectionString);
     }
 
@@ -212,7 +214,7 @@ public sealed class MediaIndexingServiceTests : IDisposable
         await CreateFileAsync("a.jpg");
         var folder = await _libraryFolders.AddAsync(_root);
 
-        var service = new MediaIndexingService(_mediaItems, _libraryFolders);
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
         await service.ScanAsync(folder);
 
         var folders = await _libraryFolders.GetAllAsync();
@@ -225,7 +227,7 @@ public sealed class MediaIndexingServiceTests : IDisposable
         var missing = Path.Combine(_root, "not-created");
         var folder = new LibraryFolder { Id = 1, Path = missing };
 
-        var service = new MediaIndexingService(_mediaItems, _libraryFolders);
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
         var report = await service.ScanAsync(folder);
 
         Assert.Equal(0, report.IndexedCount);
@@ -241,10 +243,119 @@ public sealed class MediaIndexingServiceTests : IDisposable
         using var cts = new CancellationTokenSource();
         await cts.CancelAsync();
 
-        var service = new MediaIndexingService(_mediaItems, _libraryFolders);
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
 
         await Assert.ThrowsAsync<OperationCanceledException>(
             () => service.ScanAsync(folder, null, cts.Token));
+    }
+
+    [Fact]
+    public async Task ScanAsync_新文件只算采样指纹_不预计算全量指纹()
+    {
+        var filePath = await CreateFileAsync("a.jpg");
+
+        await ScanAsync();
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.NotNull(item.QuickHash);
+        Assert.Equal(MediaContentHasher.TryComputeQuickHash(filePath), item.QuickHash);
+        Assert.Null(item.ContentHash);
+    }
+
+    [Fact]
+    public async Task ScanAsync_未变化文件重复扫描_保留同一采样指纹()
+    {
+        var filePath = await CreateFileAsync("a.jpg");
+        await ScanAsync();
+
+        var first = (await _mediaItems.QueryAsync(new MediaQuery())).Single().QuickHash;
+        Assert.NotNull(first);
+        Assert.Equal(MediaContentHasher.TryComputeQuickHash(filePath), first);
+
+        await ScanAsync();
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.Equal(first, item.QuickHash);
+        Assert.Null(item.ContentHash);
+    }
+
+    [Fact]
+    public async Task ScanAsync_文件大小与修改时间未变_复用旧采样指纹不重读文件()
+    {
+        var filePath = await CreateFileAsync("a.jpg");
+        var originalTime = File.GetLastWriteTimeUtc(filePath);
+        await ScanAsync();
+
+        var originalQuick = (await _mediaItems.QueryAsync(new MediaQuery())).Single().QuickHash;
+        Assert.NotNull(originalQuick);
+
+        // 构造「大小与修改时间均未变、内容已不同」的文件：正常编辑会改变时间与大小，
+        // 本用例锁定增量判定契约——两项状态一致时复用旧采样指纹，不重新读取文件。
+        await File.WriteAllBytesAsync(filePath, System.Text.Encoding.UTF8.GetBytes("XXXX"));
+        File.SetLastWriteTimeUtc(filePath, originalTime);
+        Assert.Equal(originalTime, File.GetLastWriteTimeUtc(filePath));
+
+        await ScanAsync();
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.Equal(originalQuick, item.QuickHash);
+    }
+
+    [Fact]
+    public async Task ScanAsync_文件内容变化_重新计算采样指纹()
+    {
+        var filePath = await CreateFileAsync("a.jpg");
+        await ScanAsync();
+
+        var oldQuick = (await _mediaItems.QueryAsync(new MediaQuery())).Single().QuickHash;
+        Assert.NotNull(oldQuick);
+
+        await File.WriteAllTextAsync(filePath, "changed-content-longer");
+        var report = await ScanAsync();
+
+        Assert.Equal(1, report.IndexedCount);
+
+        var item = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        Assert.NotNull(item.QuickHash);
+        Assert.NotEqual(oldQuick, item.QuickHash);
+        Assert.Equal(MediaContentHasher.TryComputeQuickHash(filePath), item.QuickHash);
+        Assert.Null(item.ContentHash);
+    }
+
+    [Fact]
+    public async Task ScanAsync_采样指纹命中收藏候选_计算全量指纹并自动重新关联()
+    {
+        // 1) 首次扫描原文件并收藏：全量指纹由收藏入口现场计算后写回索引。
+        var original = await CreateFileAsync("a.jpg");
+        await ScanAsync();
+        var originalItem = (await _mediaItems.QueryAsync(new MediaQuery())).Single();
+        var fullHash = MediaContentHasher.TryComputeHash(original);
+        var quickHash = MediaContentHasher.TryComputeQuickHash(original);
+        Assert.NotNull(fullHash);
+        Assert.NotNull(quickHash);
+
+        await _mediaItems.UpsertBatchAsync([originalItem with { ContentHash = fullHash, QuickHash = quickHash }]);
+        await _favorites.SetFavoriteAsync([fullHash!], true);
+
+        // 2) 原文件与索引条目消失后收藏转为缺失。
+        File.Delete(original);
+        await ScanAsync();
+        Assert.True((await _favorites.QueryAsync(new FavoriteQuery { Take = 10 })).Single().IsMissing);
+
+        // 3) 相同内容放入新路径重新索引：采样指纹命中候选，全量确认后自动重新关联。
+        var moved = Path.Combine(_root, "2020", "20201010", "renamed.jpg");
+        Directory.CreateDirectory(Path.GetDirectoryName(moved)!);
+        await File.WriteAllTextAsync(moved, "test");
+
+        await ScanAsync();
+
+        var newItem = (await _mediaItems.QueryAsync(new MediaQuery())).Single(item => item.Path == moved);
+        Assert.Equal(fullHash, newItem.ContentHash);
+        Assert.Equal(quickHash, newItem.QuickHash);
+
+        var entry = (await _favorites.QueryAsync(new FavoriteQuery { Take = 10 })).Single();
+        Assert.False(entry.IsMissing);
+        Assert.Equal(moved, entry.Item.Path);
     }
 
     /// <summary>在扫描目录下创建文件并返回其完整路径。</summary>
@@ -266,7 +377,7 @@ public sealed class MediaIndexingServiceTests : IDisposable
     private async Task<IndexingReport> ScanAsync(IProgress<IndexingProgress>? progress = null)
     {
         var folder = await _libraryFolders.AddAsync(_root);
-        var service = new MediaIndexingService(_mediaItems, _libraryFolders);
+        var service = new MediaIndexingService(_mediaItems, _libraryFolders, favorites: _favorites);
 
         return await service.ScanAsync(folder, progress);
     }
@@ -281,7 +392,8 @@ public sealed class MediaIndexingServiceTests : IDisposable
         var service = new MediaIndexingService(
             _mediaItems,
             _libraryFolders,
-            fileEnumerator: new StubMediaFileEnumerator(discoveredFiles, inaccessibleDirectories));
+            fileEnumerator: new StubMediaFileEnumerator(discoveredFiles, inaccessibleDirectories),
+            favorites: _favorites);
 
         return await service.ScanAsync(folder);
     }

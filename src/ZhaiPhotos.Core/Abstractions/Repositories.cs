@@ -47,11 +47,11 @@ public interface IMediaItemRepository
     /// <param name="cancellationToken">取消令牌。</param>
     Task DeleteByPathsAsync(IReadOnlyList<string> paths, CancellationToken cancellationToken = default);
 
-    /// <summary>按完整路径批量查询条目主键。</summary>
+    /// <summary>按完整路径批量查询条目主键、路径与内容指纹。</summary>
     /// <param name="paths">待查询的文件路径。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    /// <returns>命中的 (主键, 路径) 对；不存在的路径不返回。</returns>
-    Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+    /// <returns>命中的 (主键, 路径, 内容指纹) 集合；不存在的路径不返回。</returns>
+    Task<IReadOnlyList<(long Id, string Path, string? ContentHash)>> GetIdPathHashesByPathsAsync(
         IReadOnlyList<string> paths,
         CancellationToken cancellationToken = default);
 
@@ -68,14 +68,29 @@ public interface IMediaItemRepository
         MediaQuery query,
         CancellationToken cancellationToken = default);
 
-    /// <summary>按主键批量设置收藏状态。</summary>
-    /// <param name="ids">条目的主键。</param>
-    /// <param name="isFavorite">目标收藏状态。</param>
+    /// <summary>取一批尚未计算内容指纹的条目，供后台指纹回填按批推进。</summary>
+    /// <param name="limit">本批最大条数。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task SetFavoriteAsync(
-        IReadOnlyList<long> ids,
-        bool isFavorite,
+    /// <returns>待计算指纹的条目；为空表示回填已全部完成。</returns>
+    Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
+        int limit,
         CancellationToken cancellationToken = default);
+
+    /// <summary>批量写入内容指纹；空字符串表示文件不可读、不再重试。</summary>
+    /// <param name="updates">(条目主键, 全量内容指纹, 快速采样指纹) 集合。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task UpdateHashBatchAsync(
+        IReadOnlyList<(long Id, string? ContentHash, string? QuickHash)> updates,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>按路径批量查询既有内容指纹与文件状态，供扫描判断能否复用旧指纹以避免重复读盘。</summary>
+    /// <param name="paths">文件路径集合。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>已入库条目的 (路径, 文件大小, 修改时间, 全量指纹, 快速指纹)；未入库路径不返回。</returns>
+    Task<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>
+        GetHashStatesByPathsAsync(
+            IReadOnlyList<string> paths,
+            CancellationToken cancellationToken = default);
 
     /// <summary>按偏移量定位单条条目，用于随机抽样。</summary>
     /// <param name="kind">媒体类型；为 null 时不限制。</param>
@@ -178,6 +193,74 @@ public interface IMusicTrackRepository
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>独立收藏仓储：收藏以内容指纹为身份，与媒体索引行解耦。</summary>
+public interface IFavoriteRepository
+{
+    /// <summary>按内容指纹批量设置收藏状态。</summary>
+    /// <param name="contentHashes">内容指纹集合。</param>
+    /// <param name="isFavorite">true 为收藏（同时刷新展示快照），false 为取消收藏（并清除分组归属）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task SetFavoriteAsync(
+        IReadOnlyList<string> contentHashes,
+        bool isFavorite,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>判断指定内容指纹是否已收藏。</summary>
+    /// <param name="contentHash">内容指纹。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<bool> IsFavoriteAsync(string contentHash, CancellationToken cancellationToken = default);
+
+    /// <summary>批量筛选出已收藏的内容指纹。</summary>
+    /// <param name="contentHashes">待检查的内容指纹集合。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlySet<string>> GetFavoriteHashesAsync(
+        IReadOnlyList<string> contentHashes,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>取回全部收藏的内容指纹，供缩略图缓存判定永久豁免条目。</summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlyList<string>> GetAllFavoriteHashesAsync(
+        CancellationToken cancellationToken = default);
+
+    /// <summary>按快速采样指纹批量查询收藏候选对应的全量内容指纹。</summary>
+    /// <param name="quickHashes">采样指纹集合。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>(采样指纹, 全量内容指纹) 集合；同一采样指纹可能对应多条候选。</returns>
+    Task<IReadOnlyList<(string QuickHash, string ContentHash)>> GetContentHashesByQuickHashesAsync(
+        IReadOnlyList<string> quickHashes,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>为缺少快速采样指纹的收藏补齐采样指纹（优先取关联索引条目，其次读取文件）。</summary>
+    /// <param name="quickHasher">文件路径到采样指纹的计算器；返回 null 表示文件不可读。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>成功补齐的收藏数量。</returns>
+    Task<int> FillMissingQuickHashesAsync(
+        Func<string, string?> quickHasher,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>按收藏查询条件分页取回条目，包含无法关联到索引行的缺失收藏。</summary>
+    /// <param name="query">收藏查询条件。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlyList<FavoriteEntry>> QueryAsync(
+        FavoriteQuery query,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>按收藏查询条件统计条目数量（含缺失收藏）。</summary>
+    /// <param name="query">收藏查询条件；分页字段不参与计数。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<int> CountByQueryAsync(
+        FavoriteQuery query,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>把旧模型（media_items.is_favorite 与旧分组关联表）迁移到独立收藏模型。</summary>
+    /// <param name="contentHasher">文件路径到内容指纹的计算器；返回 null 表示文件不可读。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>迁移的收藏数量；旧表不存在时返回 0。</returns>
+    Task<int> MigrateLegacyFavoritesAsync(
+        Func<string, string?> contentHasher,
+        CancellationToken cancellationToken = default);
+}
+
 /// <summary>收藏分组仓储。</summary>
 public interface IFavoriteGroupRepository
 {
@@ -202,29 +285,29 @@ public interface IFavoriteGroupRepository
     /// <param name="cancellationToken">取消令牌。</param>
     Task DeleteAsync(long id, CancellationToken cancellationToken = default);
 
-    /// <summary>批量设定条目与分组的归属关系。</summary>
+    /// <summary>批量设定收藏与分组的归属关系。</summary>
     /// <param name="groupId">分组主键。</param>
-    /// <param name="mediaIds">条目主键集合。</param>
+    /// <param name="contentHashes">收藏的内容指纹集合。</param>
     /// <param name="isMember">true 为加入分组（同时置为已收藏），false 为移出分组（不动收藏状态）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task SetMembershipAsync(
         long groupId,
-        IReadOnlyList<long> mediaIds,
+        IReadOnlyList<string> contentHashes,
         bool isMember,
         CancellationToken cancellationToken = default);
 
-    /// <summary>清除条目在全部分组中的归属，用于取消收藏与删除条目。</summary>
-    /// <param name="mediaIds">条目主键集合。</param>
+    /// <summary>清除收藏在全部分组中的归属，用于取消收藏。</summary>
+    /// <param name="contentHashes">收藏的内容指纹集合。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task ClearMembershipAsync(
-        IReadOnlyList<long> mediaIds,
+        IReadOnlyList<string> contentHashes,
         CancellationToken cancellationToken = default);
 
-    /// <summary>按条目主键批量取回其所属分组主键，供界面还原勾选态。</summary>
-    /// <param name="mediaIds">条目主键集合。</param>
+    /// <summary>按内容指纹批量取回其所属分组主键，供界面还原勾选态。</summary>
+    /// <param name="contentHashes">内容指纹集合。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    /// <returns>条目主键到分组主键集合的映射；无归属的条目对应空集合。</returns>
-    Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-        IReadOnlyList<long> mediaIds,
+    /// <returns>内容指纹到分组主键集合的映射；无归属的指纹对应空集合。</returns>
+    Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+        IReadOnlyList<string> contentHashes,
         CancellationToken cancellationToken = default);
 }

@@ -56,6 +56,7 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
     private static readonly TimeSpan StaleReleaseDelay = TimeSpan.FromSeconds(5);
 
     private readonly IMediaItemRepository _mediaItems;
+    private readonly IFavoriteRepository _favorites;
     private readonly IVideoMetadataReader _metadataReader;
     private readonly IVideoPlaybackItemFactory _playbackItemFactory;
     private readonly IMusicLibraryService _musicLibrary;
@@ -111,23 +112,27 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
 
     /// <summary>初始化短片页视图模型。</summary>
     /// <param name="mediaItems">媒体条目仓储，用于取视频候选。</param>
+    /// <param name="favorites">独立收藏仓储，用于持久化收藏状态。</param>
     /// <param name="metadataReader">视频元数据读取器，用于判定音轨与时长。</param>
     /// <param name="playbackItemFactory">播放项工厂。</param>
     /// <param name="musicLibrary">音乐库服务，提供背景音乐候选。</param>
     /// <param name="dispatcherQueue">调度队列；为空时取当前线程队列。</param>
     public ShortViewModel(
         IMediaItemRepository mediaItems,
+        IFavoriteRepository favorites,
         IVideoMetadataReader metadataReader,
         IVideoPlaybackItemFactory playbackItemFactory,
         IMusicLibraryService musicLibrary,
         DispatcherQueue? dispatcherQueue = null)
     {
         ArgumentNullException.ThrowIfNull(mediaItems);
+        ArgumentNullException.ThrowIfNull(favorites);
         ArgumentNullException.ThrowIfNull(metadataReader);
         ArgumentNullException.ThrowIfNull(playbackItemFactory);
         ArgumentNullException.ThrowIfNull(musicLibrary);
 
         _mediaItems = mediaItems;
+        _favorites = favorites;
         _metadataReader = metadataReader;
         _playbackItemFactory = playbackItemFactory;
         _musicLibrary = musicLibrary;
@@ -321,7 +326,31 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         }
 
         var target = !IsFavorite;
-        await _mediaItems.SetFavoriteAsync([item.Id], target);
+        var hash = item.ContentHash;
+        var quickHash = item.QuickHash;
+
+        // 索引阶段普通文件不再预计算全量指纹：收藏时现场计算一次并写回索引。
+        if (string.IsNullOrWhiteSpace(hash))
+        {
+            var path = item.Path;
+            var computed = await Task.Run(() =>
+            {
+                var full = MediaContentHasher.TryComputeHash(path);
+                var quick = string.IsNullOrWhiteSpace(full) ? null : MediaContentHasher.TryComputeQuickHash(path);
+                return (full, quick);
+            });
+
+            if (string.IsNullOrWhiteSpace(computed.full))
+            {
+                return;
+            }
+
+            hash = computed.full;
+            quickHash = computed.quick;
+            await _mediaItems.UpsertBatchAsync([item with { ContentHash = hash, QuickHash = quickHash }]);
+        }
+
+        await _favorites.SetFavoriteAsync([hash], target);
 
         _dispatcherQueue.TryEnqueue(() =>
         {
@@ -336,7 +365,12 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
             // 只生成一个新实例并同时写入候选池与当前项：
             // record 的 with 每次都产生新对象，若两处各建一个，ReferenceEquals 守卫在第二次
             // 切换时恒为 false，候选池不再更新，切走再切回收藏态会回退。
-            var updated = item with { IsFavorite = target };
+            var updated = item with
+            {
+                IsFavorite = target,
+                ContentHash = hash,
+                QuickHash = quickHash
+            };
 
             if ((uint)_playlistIndex < (uint)_playlist.Count && ReferenceEquals(_playlist[_playlistIndex], item))
             {

@@ -168,30 +168,30 @@ public sealed partial class FavoriteGroupViewModel : ObservableObject
         await LoadAsync();
     }
 
-    /// <summary>批量设定条目的分组归属，供图库页选择菜单调用。</summary>
+    /// <summary>批量设定收藏的分组归属，供图库页选择菜单调用。</summary>
     /// <param name="groupId">分组主键。</param>
-    /// <param name="mediaIds">条目主键集合。</param>
+    /// <param name="contentHashes">条目内容指纹集合。</param>
     /// <param name="isMember">true 为加入分组，false 为移出分组。</param>
     public async Task ApplyMembershipAsync(
         long groupId,
-        IReadOnlyList<long> mediaIds,
+        IReadOnlyList<string> contentHashes,
         bool isMember)
     {
-        if (mediaIds.Count == 0)
+        if (contentHashes.Count == 0)
         {
             return;
         }
 
-        await _groups.SetMembershipAsync(groupId, mediaIds, isMember);
+        await _groups.SetMembershipAsync(groupId, contentHashes, isMember);
         await LoadAsync();
     }
 
-    /// <summary>批量取回条目的所属分组，供选择菜单还原勾选态。</summary>
-    /// <param name="mediaIds">条目主键集合。</param>
-    /// <returns>条目主键到分组主键集合的映射。</returns>
-    public Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-        IReadOnlyList<long> mediaIds) =>
-        _groups.GetGroupIdsByMediaAsync(mediaIds);
+    /// <summary>批量取回收藏的所属分组，供选择菜单还原勾选态。</summary>
+    /// <param name="contentHashes">条目内容指纹集合。</param>
+    /// <returns>内容指纹到分组主键集合的映射。</returns>
+    public Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+        IReadOnlyList<string> contentHashes) =>
+        _groups.GetGroupIdsByHashesAsync(contentHashes);
 }
 
 /// <summary>收藏下拉菜单中的一个可勾选项；「未分组」以主键 0 表示。</summary>

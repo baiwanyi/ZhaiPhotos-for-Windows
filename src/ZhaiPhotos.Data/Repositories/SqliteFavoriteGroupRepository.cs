@@ -1,16 +1,15 @@
 /**
  * 收藏分组的 SQLite 仓储实现。
- * 职责：实现分组的增删改名、成员关系的批量写入与清理，以及按条目反查所属分组。
+ * 职责：实现分组的增删改名、收藏与分组归属的批量写入与清理，以及按内容指纹反查所属分组。
  * 复用约定：全部使用参数化查询，IN 子句的参数名由序号生成、不含外部数据；
  *          每次操作独立连接并依赖连接池，批量写落在单个事务内；
  *          时间以 ISO8601 往返格式文本存取，时间源可注入以便测试。
- * 关键约束：加入分组必须同时把条目置为已收藏（同一事务），否则分组查询会因 is_favorite=0 查不到成员；
+ * 关键约束：加入分组必须确保该内容指纹已在收藏表中（同事务从索引行快照写入），否则分组查询查不到成员；
  *          移出分组不动收藏状态，收藏语义与分组语义相互独立；
- *          成员计数只统计仍处于收藏态的条目，与界面和查询口径一致；
- *          关联行的清理不依赖数据库级联（外键开关是连接级的），由本仓储与条目仓储各自显式删除。
+ *          关联行只以内容指纹为键，删除媒体索引行不影响分组归属；
+ *          关联行清理不依赖数据库级联（外键开关是连接级的），由本仓储与收藏仓储各自显式删除。
  */
 
-using System.Globalization;
 using Microsoft.Data.Sqlite;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
@@ -30,8 +29,7 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
                g.sort_order,
                (SELECT COUNT(*)
                   FROM favorite_group_items AS i
-                  INNER JOIN media_items AS m ON m.id = i.media_id
-                 WHERE i.group_id = g.id AND m.is_favorite = 1) AS item_count
+                 WHERE i.group_id = g.id) AS item_count
         FROM favorite_groups AS g
         """;
 
@@ -128,23 +126,38 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
+        using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        // 显式删除分组关联，不依赖连接级外键开关；收藏记录本身保持不变。
+        using var linkCommand = connection.CreateCommand();
+        linkCommand.Transaction = transaction;
+        linkCommand.CommandText = "DELETE FROM favorite_group_items WHERE group_id = @id;";
+        linkCommand.Parameters.AddWithValue("@id", id);
+        await linkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "DELETE FROM favorite_groups WHERE id = @id;";
         command.Parameters.AddWithValue("@id", id);
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task SetMembershipAsync(
         long groupId,
-        IReadOnlyList<long> mediaIds,
+        IReadOnlyList<string> contentHashes,
         bool isMember,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(mediaIds);
+        ArgumentNullException.ThrowIfNull(contentHashes);
 
-        if (mediaIds.Count == 0)
+        var hashes = NormalizeHashes(contentHashes);
+
+        if (hashes.Count == 0)
         {
             return;
         }
@@ -156,25 +169,37 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        // 先统一置收藏：分组视图的查询条件带 is_favorite = 1，不置位则成员在分组里查不到。
+        var nowUtc = FormatUtc(_timeProvider.GetUtcNow());
+
+        // 入组隐含收藏：先从索引行按指纹快照写入收藏表，再建立归属，否则分组查询会查不到成员。
         if (isMember)
         {
-            foreach (var chunk in mediaIds.Chunk(MaxItemsPerBatch))
+            using var ensureFavorite = connection.CreateCommand();
+            ensureFavorite.Transaction = transaction;
+            ensureFavorite.CommandText = """
+                INSERT OR IGNORE INTO favorites (
+                    content_hash, created_utc, file_name, last_path, kind, file_size,
+                    width, height, taken_utc)
+                SELECT m.content_hash, @now, m.file_name, m.path, m.kind, m.file_size,
+                       m.width, m.height, m.taken_utc
+                FROM media_items AS m
+                WHERE m.id = (
+                    SELECT m2.id FROM media_items AS m2
+                    WHERE m2.content_hash = @hash AND m2.deleted_utc IS NULL
+                    ORDER BY m2.modified_utc DESC, m2.id DESC
+                    LIMIT 1);
+                """;
+            var hashParam = ensureFavorite.Parameters.Add("@hash", SqliteType.Text);
+            ensureFavorite.Parameters.AddWithValue("@now", nowUtc);
+
+            foreach (var hash in hashes)
             {
-                var names = SqliteInClause.Build(chunk.Length);
-
-                using var favoriteCommand = connection.CreateCommand();
-                favoriteCommand.Transaction = transaction;
-                favoriteCommand.CommandText = $"UPDATE media_items SET is_favorite = 1 WHERE id IN ({names});";
-                SqliteInClause.Bind(favoriteCommand.Parameters, chunk);
-
-                await favoriteCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                hashParam.Value = hash;
+                await ensureFavorite.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
 
-        var addedUtc = FormatUtc(_timeProvider.GetUtcNow());
-
-        foreach (var chunk in mediaIds.Chunk(MaxItemsPerBatch))
+        foreach (var chunk in hashes.Chunk(MaxItemsPerBatch))
         {
             var names = SqliteInClause.Build(chunk.Length);
 
@@ -185,17 +210,17 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
             {
                 // OR IGNORE：重复入组是幂等操作，主键冲突不是错误，无需先查后写。
                 command.CommandText =
-                    $"INSERT OR IGNORE INTO favorite_group_items (media_id, group_id, added_utc) "
-                    + $"SELECT id, @group_id, @added_utc FROM media_items WHERE id IN ({names});";
+                    $"INSERT OR IGNORE INTO favorite_group_items (content_hash, group_id, added_utc) "
+                    + $"SELECT content_hash, @group_id, @added_utc FROM favorites WHERE content_hash IN ({names});";
             }
             else
             {
                 command.CommandText =
-                    $"DELETE FROM favorite_group_items WHERE group_id = @group_id AND media_id IN ({names});";
+                    $"DELETE FROM favorite_group_items WHERE group_id = @group_id AND content_hash IN ({names});";
             }
 
             command.Parameters.AddWithValue("@group_id", groupId);
-            command.Parameters.AddWithValue("@added_utc", addedUtc);
+            command.Parameters.AddWithValue("@added_utc", nowUtc);
             SqliteInClause.Bind(command.Parameters, chunk);
 
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -206,12 +231,14 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
 
     /// <inheritdoc />
     public async Task ClearMembershipAsync(
-        IReadOnlyList<long> mediaIds,
+        IReadOnlyList<string> contentHashes,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(mediaIds);
+        ArgumentNullException.ThrowIfNull(contentHashes);
 
-        if (mediaIds.Count == 0)
+        var hashes = NormalizeHashes(contentHashes);
+
+        if (hashes.Count == 0)
         {
             return;
         }
@@ -223,13 +250,13 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        foreach (var chunk in mediaIds.Chunk(MaxItemsPerBatch))
+        foreach (var chunk in hashes.Chunk(MaxItemsPerBatch))
         {
             var names = SqliteInClause.Build(chunk.Length);
 
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = $"DELETE FROM favorite_group_items WHERE media_id IN ({names});";
+            command.CommandText = $"DELETE FROM favorite_group_items WHERE content_hash IN ({names});";
             SqliteInClause.Bind(command.Parameters, chunk);
 
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -239,69 +266,62 @@ public sealed class SqliteFavoriteGroupRepository : IFavoriteGroupRepository
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-        IReadOnlyList<long> mediaIds,
+    public async Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+        IReadOnlyList<string> contentHashes,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(mediaIds);
+        ArgumentNullException.ThrowIfNull(contentHashes);
 
-        var accumulator = new Dictionary<long, List<long>>();
+        var accumulator = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+        var hashes = NormalizeHashes(contentHashes);
 
-        if (mediaIds.Count == 0)
+        if (hashes.Count == 0)
         {
-            return new Dictionary<long, IReadOnlyList<long>>();
+            return new Dictionary<string, IReadOnlyList<long>>();
         }
 
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        foreach (var chunk in mediaIds.Chunk(MaxItemsPerBatch))
+        foreach (var chunk in hashes.Chunk(MaxItemsPerBatch))
         {
             var names = SqliteInClause.Build(chunk.Length);
 
             using var command = connection.CreateCommand();
             command.CommandText =
-                $"SELECT media_id, group_id FROM favorite_group_items WHERE media_id IN ({names});";
+                $"SELECT content_hash, group_id FROM favorite_group_items WHERE content_hash IN ({names});";
             SqliteInClause.Bind(command.Parameters, chunk);
 
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                var mediaId = reader.GetInt64(0);
+                var contentHash = reader.GetString(0);
                 var groupId = reader.GetInt64(1);
 
-                if (!accumulator.TryGetValue(mediaId, out var list))
+                if (!accumulator.TryGetValue(contentHash, out var list))
                 {
                     list = [];
-                    accumulator[mediaId] = list;
+                    accumulator[contentHash] = list;
                 }
 
                 list.Add(groupId);
             }
         }
 
-        // 调用方按 TryGetValue 判空即可得到「无归属」语义，未登记的条目不必补空集合。
+        // 调用方按 TryGetValue 判空即可得到「无归属」语义，未登记的指纹不必补空集合。
         return accumulator.ToDictionary(
             pair => pair.Key,
-            pair => (IReadOnlyList<long>)pair.Value);
+            pair => (IReadOnlyList<long>)pair.Value,
+            StringComparer.OrdinalIgnoreCase);
     }
 
-    private static async Task<FavoriteGroup?> FindByNameAsync(
-        SqliteConnection connection,
-        string name,
-        CancellationToken cancellationToken)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = $"{SelectColumns} WHERE g.name = @name;";
-        command.Parameters.AddWithValue("@name", name.Trim());
-
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? MapGroup(reader)
-            : null;
-    }
+    private static List<string> NormalizeHashes(IReadOnlyList<string> contentHashes) =>
+        contentHashes
+            .Where(hash => !string.IsNullOrWhiteSpace(hash))
+            .Select(hash => hash.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private static FavoriteGroup MapGroup(SqliteDataReader reader) => new()
     {

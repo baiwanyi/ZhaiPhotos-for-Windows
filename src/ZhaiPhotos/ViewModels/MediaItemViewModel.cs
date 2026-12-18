@@ -12,6 +12,8 @@
  *          缩略图有加载中/已加载/失败/缺失四态（ThumbnailState），由界面据此在骨架屏、错误占位
  *          与「缺失占位（文件名 + 完整路径）」之间切换；缺失仅指文件不存在，判定发生在解码
  *          失败之后且在线程池执行；
+ *          IsLocalMissing 是独立于缩略图状态的「收藏条目本地文件缺失」标记，由收藏视图判断后传入，
+ *          缺失条目仍展示缓存缩略图并由界面叠加红色边框；合成缺失条目的媒体主键为 0；
  *          取消**不属于失败**，滚出视口的取消须回落为加载中，否则界面会随机冒出错误占位。
  */
 
@@ -33,7 +35,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
     /// <summary>显示尺寸容差（逻辑像素）：布局抖动在该幅度内视为不变。</summary>
     private const double DisplaySizeTolerance = 1.0;
 
-    private readonly Func<long, string, int, bool, CancellationToken, Task<BitmapImage?>> _thumbnailLoader;
+    private readonly Func<long, string?, string, int, bool, CancellationToken, Task<BitmapImage?>> _thumbnailLoader;
 
     [ObservableProperty]
     private BitmapImage? _thumbnail;
@@ -95,9 +97,11 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
     /// <summary>初始化列表项视图模型。</summary>
     /// <param name="item">媒体条目。</param>
     /// <param name="thumbnailLoader">缩略图加载委托。</param>
+    /// <param name="isLocalMissing">是否为「索引已移除但收藏保留」的缺失条目。</param>
     public MediaItemViewModel(
         MediaItem item,
-        Func<long, string, int, bool, CancellationToken, Task<BitmapImage?>> thumbnailLoader)
+        Func<long, string?, string, int, bool, CancellationToken, Task<BitmapImage?>> thumbnailLoader,
+        bool isLocalMissing = false)
     {
         ArgumentNullException.ThrowIfNull(item);
         ArgumentNullException.ThrowIfNull(thumbnailLoader);
@@ -105,6 +109,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         Item = item;
         _thumbnailLoader = thumbnailLoader;
         IsFavorite = item.IsFavorite;
+        IsLocalMissing = isLocalMissing;
     }
 
     /// <summary>底层媒体条目。</summary>
@@ -123,6 +128,12 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
     /// <summary>主键。</summary>
     public long Id => Item.Id;
+
+    /// <summary>内容指纹；用于收藏操作与缩略图缓存键，未计算时为 null。</summary>
+    public string? ContentHash => Item.ContentHash;
+
+    /// <summary>是否为本地文件缺失的收藏条目：由收藏视图在关联不到索引行时置位，界面据此显示红色边框。</summary>
+    public bool IsLocalMissing { get; }
 
     /// <summary>文件名。</summary>
     public string FileName => Item.FileName;
@@ -152,6 +163,15 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         IsFavorite = isFavorite;
         OnPropertyChanged(nameof(FavoriteGlyph));
         OnPropertyChanged(nameof(FavoriteBrush));
+    }
+
+    /// <summary>写入现场计算出的内容指纹与采样指纹，供后续收藏/取消收藏与缓存键使用。</summary>
+    /// <param name="contentHash">全量 SHA-256 内容指纹。</param>
+    /// <param name="quickHash">快速采样指纹；可为 null。</param>
+    public void SetHashes(string contentHash, string? quickHash)
+    {
+        Item = Item with { ContentHash = contentHash, QuickHash = quickHash };
+        OnPropertyChanged(nameof(ContentHash));
     }
 
     /// <summary>宽高比；按预取尺寸、索引尺寸、位图尺寸的顺序取值，均缺失时按方图处理。</summary>
@@ -449,7 +469,8 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
         try
         {
-            var bitmap = await _thumbnailLoader(Item.Id, Item.Path, target, highPriority, _loadCts.Token);
+            var bitmap = await _thumbnailLoader(
+                Item.Id, Item.ContentHash, Item.Path, target, highPriority, _loadCts.Token);
 
             if (bitmap is not null)
             {

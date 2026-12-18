@@ -8,7 +8,8 @@
  *          进度通过 IProgress 回到 UI 线程更新计数与文案；
  *          元数据回填走 MediaMetadataBackfillService，与扫描的进度体系相互独立。
  * 关键约束：扫描期间禁止再次启动扫描，否则两个任务会同时写入同一批路径；
- *          移除扫描源时必须同步清理其下的索引条目与缩略图缓存，否则会留下僵尸记录与空占 LRU 配额的孤儿条目；
+ *          移除扫描源时清理其下的索引条目与缩略图缓存，但收藏按内容指纹独立存在、
+ *          其缩略图缓存必须保留（收藏视图以缺失状态展示）；否则会留下僵尸记录与空占 LRU 配额的孤儿条目；
  *          路径来自用户选择，入库前必须经 PathGuard 规范化，保证与索引时的前缀一致；
  *          目录总量在枚举完成前不可知，进度只上报累计值，界面按不确定进度条呈现；
  *          回填结果不影响索引成败，故不纳入扫描的状态流转与错误处理，只作静默后台推进。
@@ -37,8 +38,10 @@ public sealed partial class SettingsViewModel : ObservableObject
 {
     private readonly ILibraryFolderRepository _libraryFolders;
     private readonly IMediaItemRepository _mediaItems;
+    private readonly IFavoriteRepository _favorites;
     private readonly MediaIndexingService _indexingService;
     private readonly MediaMetadataBackfillService _metadataBackfill;
+    private readonly MediaHashBackfillService _hashBackfill;
     private readonly ISettingsService _settings;
     private readonly IMusicLibraryService _musicLibrary;
     private readonly IThumbnailService _thumbnails;
@@ -146,8 +149,10 @@ public sealed partial class SettingsViewModel : ObservableObject
     public SettingsViewModel(
         ILibraryFolderRepository libraryFolders,
         IMediaItemRepository mediaItems,
+        IFavoriteRepository favorites,
         MediaIndexingService indexingService,
         MediaMetadataBackfillService metadataBackfill,
+        MediaHashBackfillService hashBackfill,
         ISettingsService settings,
         IMusicLibraryService musicLibrary,
         IThumbnailService thumbnails,
@@ -156,16 +161,20 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(libraryFolders);
         ArgumentNullException.ThrowIfNull(mediaItems);
+        ArgumentNullException.ThrowIfNull(favorites);
         ArgumentNullException.ThrowIfNull(indexingService);
         ArgumentNullException.ThrowIfNull(metadataBackfill);
+        ArgumentNullException.ThrowIfNull(hashBackfill);
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(musicLibrary);
         ArgumentNullException.ThrowIfNull(thumbnails);
 
         _libraryFolders = libraryFolders;
         _mediaItems = mediaItems;
+        _favorites = favorites;
         _indexingService = indexingService;
         _metadataBackfill = metadataBackfill;
+        _hashBackfill = hashBackfill;
         _settings = settings;
         _musicLibrary = musicLibrary;
         _thumbnails = thumbnails;
@@ -754,7 +763,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         if (stalePaths.Count > 0)
         {
-            var stalePairs = await _mediaItems.GetIdPathPairsByPathsAsync(stalePaths);
+            var stalePairs = await _mediaItems.GetIdPathHashesByPathsAsync(stalePaths);
             await _mediaItems.DeleteByPathsAsync(stalePaths);
             await InvalidateThumbnailsAsync(stalePaths, stalePairs);
         }
@@ -855,18 +864,28 @@ public sealed partial class SettingsViewModel : ObservableObject
         // 扫描整体交给线程池：枚举器是惰性迭代，首批写入前的那段枚举原本在调用线程
         // （即 UI 线程）上同步执行，目录里文件极多时会把消息循环卡住数秒乃至更久，
         // 表现为界面无响应。进度仍经 Progress 回到 UI 线程更新，界面全程可响应。
-        var report = await Task.Run(() => _indexingService.ScanAsync(row.Folder, progress));
-        IndexProgress = 100;
-        row.UpdateLastScan(report.CompletedUtc);
-        RefreshLastIndexText();
+        // 索引期间暂停后台内容指纹回填：两者都需逐文件读盘，同时运行会争抢磁盘让扫描明显变慢。
+        _hashBackfill.Pause();
 
-        // 对账误删防护的可观测出口：存在不可访问目录时发现集合不完整，
-        // 服务端已跳过失效条目清理，须明确告知用户（否则「条目没被清掉」会被误判为扫描失灵）。
-        if (report.InaccessibleDirectoryCount > 0)
+        try
         {
-            StatusText = report.InaccessibleDirectoryCount == 1
-                ? "警告：1 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。"
-                : $"警告：{report.InaccessibleDirectoryCount} 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。";
+            var report = await Task.Run(() => _indexingService.ScanAsync(row.Folder, progress));
+            IndexProgress = 100;
+            row.UpdateLastScan(report.CompletedUtc);
+            RefreshLastIndexText();
+
+            // 对账误删防护的可观测出口：存在不可访问目录时发现集合不完整，
+            // 服务端已跳过失效条目清理，须明确告知用户（否则「条目没被清掉」会被误判为扫描失灵）。
+            if (report.InaccessibleDirectoryCount > 0)
+            {
+                StatusText = report.InaccessibleDirectoryCount == 1
+                    ? "警告：1 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。"
+                    : $"警告：{report.InaccessibleDirectoryCount} 个子目录无法访问，本次已跳过失效条目清理以保护索引数据。";
+            }
+        }
+        finally
+        {
+            _hashBackfill.Resume();
         }
     }
 
@@ -991,7 +1010,7 @@ public sealed partial class SettingsViewModel : ObservableObject
 
         if (stalePaths.Count > 0)
         {
-            var stalePairs = await _mediaItems.GetIdPathPairsByPathsAsync(stalePaths);
+            var stalePairs = await _mediaItems.GetIdPathHashesByPathsAsync(stalePaths);
             await _mediaItems.DeleteByPathsAsync(stalePaths);
             await InvalidateThumbnailsAsync(stalePaths, stalePairs);
         }
@@ -1005,20 +1024,40 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     /// <summary>批量清理指定媒体的内存位图与磁盘缩略图条目。</summary>
     /// <param name="paths">源媒体文件完整路径。</param>
-    /// <param name="pairs">删除索引前查得的主键与路径配对。</param>
-    /// <remarks>逐条 Invalidate 含同步文件删除，大目录放线程池避免阻塞界面；不接受取消令牌，与索引清理同属必须完成的收尾。主键映射查不到时按 0 走路径键。</remarks>
-    private Task InvalidateThumbnailsAsync(
+    /// <param name="pairs">删除索引前查得的主键、路径与内容指纹。</param>
+    /// <remarks>逐条 Invalidate 含同步文件删除，大目录放线程池避免阻塞界面；不接受取消令牌，与索引清理同属必须完成的收尾。
+    /// 已收藏条目的缩略图缓存必须保留：收藏独立于索引，缺失收藏仍依赖缓存展示。主键映射查不到时按 0 走路径键。</remarks>
+    private async Task InvalidateThumbnailsAsync(
         IReadOnlyList<string> paths,
-        IReadOnlyList<(long Id, string Path)> pairs) =>
-        Task.Run(() =>
+        IReadOnlyList<(long Id, string Path, string? ContentHash)> pairs)
+    {
+        var hashes = pairs
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.ContentHash))
+            .Select(pair => pair.ContentHash!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var favoriteHashes = await _favorites.GetFavoriteHashesAsync(hashes, CancellationToken.None);
+
+        await Task.Run(() =>
         {
-            var idsByPath = pairs.ToDictionary(pair => pair.Path, pair => pair.Id, StringComparer.OrdinalIgnoreCase);
+            var idsByPath = pairs.ToDictionary(
+                pair => pair.Path,
+                pair => (pair.Id, pair.ContentHash),
+                StringComparer.OrdinalIgnoreCase);
 
             foreach (var path in paths)
             {
-                _thumbnails.Invalidate(idsByPath.TryGetValue(path, out var id) ? id : 0, path);
+                var (id, contentHash) = idsByPath.TryGetValue(path, out var pair) ? pair : (0, null);
+
+                if (!string.IsNullOrWhiteSpace(contentHash) && favoriteHashes.Contains(contentHash))
+                {
+                    continue;
+                }
+
+                _thumbnails.Invalidate(id, contentHash, path);
             }
         }, CancellationToken.None);
+    }
 
     /// <summary>对全部启用的扫描源执行索引扫描。</summary>
     [RelayCommand(CanExecute = nameof(CanStartIndexing))]

@@ -23,7 +23,7 @@ public sealed class MediaItemViewModelTests
 {
     private static MediaItemViewModel CreateItem(MediaItem? item = null) => new(
         item ?? new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-        (_, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
+        (_, _, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
 
     [Fact]
     public void SetFavorite_回写Item与字形()
@@ -126,7 +126,7 @@ public sealed class MediaItemViewModelTests
                 FileName = "a.jpg",
                 Kind = MediaKind.Image
             },
-            (_, _, size, _, _) =>
+            (_, _, _, size, _, _) =>
             {
                 requestedSize = size;
                 return Task.FromResult<BitmapImage?>(null);
@@ -170,7 +170,7 @@ public sealed class MediaItemViewModelTests
                     FileName = Path.GetFileName(path),
                     Kind = MediaKind.Image
                 },
-                (_, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
+                (_, _, _, _, _, _) => Task.FromResult<BitmapImage?>(null));
 
             await item.EnsureThumbnailAsync(256);
 
@@ -190,7 +190,7 @@ public sealed class MediaItemViewModelTests
         var gate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, _, _, token) =>
+            (_, _, _, _, _, token) =>
             {
                 token.Register(() => gate.TrySetCanceled(token));
                 return gate.Task;
@@ -214,7 +214,7 @@ public sealed class MediaItemViewModelTests
         var gate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, _, _, _) =>
+            (_, _, _, _, _, _) =>
             {
                 loadCount++;
                 return gate.Task;
@@ -236,7 +236,7 @@ public sealed class MediaItemViewModelTests
         var firstGate = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, _, _, _) =>
+            (_, _, _, _, _, _) =>
             {
                 loadCount++;
                 return firstGate.Task;
@@ -268,7 +268,7 @@ public sealed class MediaItemViewModelTests
 
         var item = new MediaItemViewModel(
             new MediaItem { Id = 1, Path = "D:\\Lib\\a.jpg", FileName = "a.jpg", Kind = MediaKind.Image },
-            (_, _, _, highPriority, _) =>
+            (_, _, _, _, highPriority, _) =>
             {
                 loadCount++;
                 highPriorityFlags.Add(highPriority);

@@ -1,13 +1,12 @@
 /**
  * 收藏分组仓储的集成测试。
- * 职责：针对真实 SQLite 文件验证分组的增删改名、成员关系写入与「未分组」查询语义。
+ * 职责：针对真实 SQLite 文件验证分组的增删改名、按内容指纹的成员关系写入与「未分组」查询语义。
  * 复用约定：每个用例在临时目录创建独立数据库并在结束时清理；
- *          媒体条目一律经 SqliteMediaItemRepository 写入，不手工拼 INSERT。
- * 关键约束：必须保留「入组即置收藏」「取消收藏后不再出现在分组查询里」「删条目不留关联残行」
- *          三条用例——它们守护的是收藏与分组的从属关系，一旦回归会出现查不到的幽灵成员。
+ *          媒体条目一律经 SqliteMediaItemRepository 写入，收藏经 SqliteFavoriteRepository 写入。
+ * 关键约束：必须保留「入组即置收藏」「取消收藏后不再出现在分组查询里」
+ *          「删索引条目后收藏与分组归属保留为缺失」三条用例——它们守护的是收藏与索引解耦的契约。
  */
 
-using System.Globalization;
 using Microsoft.Data.Sqlite;
 using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.Data.Repositories;
@@ -22,6 +21,7 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     private readonly string _databasePath;
     private readonly SqliteDatabaseInitializer _initializer;
     private readonly SqliteMediaItemRepository _mediaItems;
+    private readonly SqliteFavoriteRepository _favorites;
     private readonly SqliteFavoriteGroupRepository _groups;
     private readonly DateTimeOffset _fixedTime = new(2026, 9, 9, 12, 0, 0, TimeSpan.Zero);
 
@@ -36,6 +36,7 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
         _initializer = new SqliteDatabaseInitializer(_databasePath);
         _initializer.Initialize();
         _mediaItems = new SqliteMediaItemRepository(_initializer.ConnectionString);
+        _favorites = new SqliteFavoriteRepository(_initializer.ConnectionString);
         _groups = new SqliteFavoriteGroupRepository(_initializer.ConnectionString);
     }
 
@@ -91,12 +92,12 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     [Fact]
     public async Task SetMembershipAsync_加入分组_同时置为收藏()
     {
-        var ids = await SeedItemsAsync(2);
+        var hashes = await SeedItemsAsync(2);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
 
-        // 入组隐含收藏：分组查询带 is_favorite = 1，不置位则成员在分组里查不到。
+        // 入组隐含收藏：收藏表按内容指纹写入后分组查询才能命中。
         var inGroup = await _mediaItems.QueryAsync(new MediaQuery
         {
             FavoriteGroupId = group.Id,
@@ -110,11 +111,11 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     [Fact]
     public async Task SetMembershipAsync_重复入组_幂等不报错()
     {
-        var ids = await SeedItemsAsync(1);
+        var hashes = await SeedItemsAsync(1);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
 
         Assert.Equal(1, (await _groups.GetAllAsync()).Single().ItemCount);
     }
@@ -122,14 +123,13 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     [Fact]
     public async Task SetMembershipAsync_移出分组_保留收藏状态()
     {
-        var ids = await SeedItemsAsync(1);
+        var hashes = await SeedItemsAsync(1);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: false);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: false);
 
-        var item = await _mediaItems.GetByIdAsync(ids[0]);
-        Assert.True(item!.IsFavorite);
+        Assert.True(await _favorites.IsFavoriteAsync(hashes[0]));
 
         Assert.Empty(await _mediaItems.QueryAsync(new MediaQuery
         {
@@ -141,10 +141,10 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     [Fact]
     public async Task QueryAsync_未分组_只取已收藏且无归属的条目()
     {
-        var ids = await SeedItemsAsync(3);
+        var hashes = await SeedItemsAsync(3);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, [ids[0]], isMember: true);
+        await _groups.SetMembershipAsync(group.Id, [hashes[0]], isMember: true);
 
         var ungrouped = await _mediaItems.QueryAsync(new MediaQuery
         {
@@ -156,7 +156,7 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
         // 只有已加入分组的那条属于「已分组」，其余两条未收藏，故未分组查询应为空。
         Assert.Empty(ungrouped);
 
-        await _mediaItems.SetFavoriteAsync([ids[1]], true);
+        await _favorites.SetFavoriteAsync([hashes[1]], true);
 
         var afterSecondFavorite = await _mediaItems.QueryAsync(new MediaQuery
         {
@@ -166,17 +166,17 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
         });
 
         Assert.Single(afterSecondFavorite);
-        Assert.Equal(ids[1], afterSecondFavorite[0].Id);
+        Assert.Equal(hashes[1], afterSecondFavorite[0].ContentHash);
     }
 
     [Fact]
     public async Task ClearMembershipAsync_清除归属_条目回到未分组()
     {
-        var ids = await SeedItemsAsync(2);
+        var hashes = await SeedItemsAsync(2);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
-        await _groups.ClearMembershipAsync(ids);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
+        await _groups.ClearMembershipAsync(hashes);
 
         Assert.Empty(await _mediaItems.QueryAsync(new MediaQuery
         {
@@ -188,10 +188,10 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
     [Fact]
     public async Task DeleteAsync_删除分组_条目保留收藏并回到未分组()
     {
-        var ids = await SeedItemsAsync(1);
+        var hashes = await SeedItemsAsync(1);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
         await _groups.DeleteAsync(group.Id);
 
         Assert.Empty(await _groups.GetAllAsync());
@@ -204,62 +204,78 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
         });
 
         Assert.Single(ungrouped);
-        Assert.Equal(ids[0], ungrouped[0].Id);
+        Assert.Equal(hashes[0], ungrouped[0].ContentHash);
     }
 
     [Fact]
-    public async Task DeleteByIdsAsync_删除条目_不留分组关联残行()
+    public async Task DeleteByIdsAsync_删除条目_收藏与分组关联保留为缺失收藏()
     {
-        var ids = await SeedItemsAsync(1);
+        var hashes = await SeedItemsAsync(1);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
+
+        var ids = (await _mediaItems.QueryAsync(new MediaQuery { Take = 10 })).Select(item => item.Id).ToList();
         await _mediaItems.DeleteByIdsAsync(ids);
 
-        Assert.Equal(0, await CountLinksAsync());
+        // 收藏与分组归属按内容指纹独立存在，索引行删除后分组关联保留，收藏视图显示为缺失条目。
+        Assert.Equal(1, await CountLinksAsync());
+
+        var entries = await _favorites.QueryAsync(new FavoriteQuery
+        {
+            FavoriteGroupId = group.Id,
+            Take = 10
+        });
+
+        Assert.Single(entries);
+        Assert.True(entries[0].IsMissing);
+        Assert.Equal(hashes[0], entries[0].Item.ContentHash);
     }
 
     [Fact]
-    public async Task GetGroupIdsByMediaAsync_按条目反查_返回所属分组()
+    public async Task GetGroupIdsByHashesAsync_按内容指纹反查_返回所属分组()
     {
-        var ids = await SeedItemsAsync(2);
+        var hashes = await SeedItemsAsync(2);
         var first = await _groups.AddAsync("旅行");
         var second = await _groups.AddAsync("家人");
 
-        await _groups.SetMembershipAsync(first.Id, [ids[0]], isMember: true);
-        await _groups.SetMembershipAsync(second.Id, [ids[0]], isMember: true);
+        await _groups.SetMembershipAsync(first.Id, [hashes[0]], isMember: true);
+        await _groups.SetMembershipAsync(second.Id, [hashes[0]], isMember: true);
 
-        var byMedia = await _groups.GetGroupIdsByMediaAsync(ids);
+        var byHash = await _groups.GetGroupIdsByHashesAsync(hashes);
 
-        Assert.Equal(2, byMedia[ids[0]].Count);
-        Assert.Contains(first.Id, byMedia[ids[0]]);
-        Assert.Contains(second.Id, byMedia[ids[0]]);
-        Assert.False(byMedia.ContainsKey(ids[1]));
+        Assert.Equal(2, byHash[hashes[0]].Count);
+        Assert.Contains(first.Id, byHash[hashes[0]]);
+        Assert.Contains(second.Id, byHash[hashes[0]]);
+        Assert.False(byHash.ContainsKey(hashes[1]));
     }
 
     [Fact]
     public async Task GetAllAsync_成员计数_不含已取消收藏的条目()
     {
-        var ids = await SeedItemsAsync(2);
+        var hashes = await SeedItemsAsync(2);
         var group = await _groups.AddAsync("旅行");
 
-        await _groups.SetMembershipAsync(group.Id, ids, isMember: true);
+        await _groups.SetMembershipAsync(group.Id, hashes, isMember: true);
         Assert.Equal(2, (await _groups.GetAllAsync()).Single().ItemCount);
 
-        await _mediaItems.SetFavoriteAsync([ids[0]], false);
+        await _favorites.SetFavoriteAsync([hashes[0]], false);
 
         Assert.Equal(1, (await _groups.GetAllAsync()).Single().ItemCount);
     }
 
-    /// <summary>写入若干媒体条目并返回其主键。</summary>
+    /// <summary>写入若干媒体条目并返回其内容指纹集合。</summary>
     /// <param name="count">条数。</param>
-    private async Task<List<long>> SeedItemsAsync(int count)
+    private async Task<List<string>> SeedItemsAsync(int count)
     {
         List<MediaItem> items = [];
+        List<string> hashes = [];
 
         for (var i = 0; i < count; i++)
         {
             var path = $"D:\\Lib\\favorite-{i}.jpg";
+            var hash = $"hash-{i}";
+            hashes.Add(hash);
 
             items.Add(new MediaItem
             {
@@ -271,36 +287,16 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
                 CreatedUtc = _fixedTime,
                 ModifiedUtc = _fixedTime,
                 IndexedUtc = _fixedTime,
-                TakenUtc = _fixedTime
+                TakenUtc = _fixedTime,
+                ContentHash = hash
             });
         }
 
         await _mediaItems.UpsertBatchAsync(items);
-
-        var ids = new List<long>();
-
-        foreach (var item in items)
-        {
-            ids.Add(await QueryIdByPathAsync(item.Path));
-        }
-
-        return ids;
+        return hashes;
     }
 
-    /// <summary>按路径取回主键。</summary>
-    /// <param name="path">文件路径。</param>
-    private async Task<long> QueryIdByPathAsync(string path)
-    {
-        var page = await _mediaItems.QueryAsync(new MediaQuery
-        {
-            DirectoryPath = Path.GetDirectoryName(path),
-            Take = 100
-        });
-
-        return page.Single(i => string.Equals(i.Path, path, StringComparison.Ordinal)).Id;
-    }
-
-    /// <summary>统计分组关联表行数，用于验证删除条目后不留残行。</summary>
+    /// <summary>统计分组关联表行数。</summary>
     private async Task<int> CountLinksAsync()
     {
         using var connection = new SqliteConnection(_initializer.ConnectionString);
@@ -309,6 +305,6 @@ public sealed class SqliteFavoriteGroupRepositoryTests : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM favorite_group_items;";
 
-        return Convert.ToInt32(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
     }
 }

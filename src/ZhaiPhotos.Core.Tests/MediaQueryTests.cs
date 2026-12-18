@@ -18,6 +18,7 @@ public sealed class MediaQueryTests : IDisposable
 {
     private readonly string _databasePath;
     private readonly SqliteMediaItemRepository _repository;
+    private readonly SqliteFavoriteRepository _favorites;
     private readonly DateTimeOffset _fixedTime = new(2026, 8, 29, 12, 0, 0, TimeSpan.Zero);
 
     /// <summary>创建临时数据库并完成迁移。</summary>
@@ -31,6 +32,7 @@ public sealed class MediaQueryTests : IDisposable
         var initializer = new SqliteDatabaseInitializer(_databasePath);
         initializer.Initialize();
         _repository = new SqliteMediaItemRepository(initializer.ConnectionString);
+        _favorites = new SqliteFavoriteRepository(initializer.ConnectionString);
     }
 
     /// <summary>清理临时数据库及其 WAL 附属文件。</summary>
@@ -318,7 +320,7 @@ public sealed class MediaQueryTests : IDisposable
         ]);
 
         var all = await _repository.QueryAsync(new MediaQuery());
-        await _repository.SetFavoriteAsync([all[0].Id], true);
+        await _favorites.SetFavoriteAsync([all[0].ContentHash!], true);
 
         Assert.Equal(1, await _repository.CountByQueryAsync(new MediaQuery { IsFavorite = true }));
         Assert.Equal(1, await _repository.CountByQueryAsync(new MediaQuery { IsFavorite = false }));
@@ -346,13 +348,15 @@ public sealed class MediaQueryTests : IDisposable
             CreateItem("D:\\Lib\\b.jpg")
         ]);
 
-        var ids = (await _repository.QueryAsync(new MediaQuery())).Select(i => i.Id).ToList();
+        var hashes = (await _repository.QueryAsync(new MediaQuery()))
+            .Select(i => i.ContentHash!)
+            .ToList();
 
-        await _repository.SetFavoriteAsync(ids, true);
+        await _favorites.SetFavoriteAsync(hashes, true);
         var favorited = await _repository.QueryAsync(new MediaQuery());
         Assert.All(favorited, i => Assert.True(i.IsFavorite));
 
-        await _repository.SetFavoriteAsync(ids, false);
+        await _favorites.SetFavoriteAsync(hashes, false);
         var unfavorited = await _repository.QueryAsync(new MediaQuery());
         Assert.All(unfavorited, i => Assert.False(i.IsFavorite));
     }
@@ -503,6 +507,7 @@ public sealed class MediaQueryTests : IDisposable
         CreatedUtc = _fixedTime,
         ModifiedUtc = modifiedAt ?? _fixedTime,
         IndexedUtc = _fixedTime,
-        TakenUtc = takenAt ?? _fixedTime
+        TakenUtc = takenAt ?? _fixedTime,
+        ContentHash = ("hash:" + path).ToLowerInvariant()
     };
 }

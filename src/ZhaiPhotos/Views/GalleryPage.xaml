@@ -173,6 +173,21 @@
                         Stretch="UniformToFill"
                         SkeletonFillsContainer="True"/>
 
+                    <!-- 本地文件缺失标记：收藏条目关联不到索引行时叠加红色描边与半透明外晕，不拦截交互。 -->
+                    <Border
+                        BorderBrush="#FFE53935"
+                        BorderThickness="2"
+                        CornerRadius="4"
+                        IsHitTestVisible="False"
+                        Visibility="{x:Bind IsLocalMissing, Converter={StaticResource BoolToVisibility}}"/>
+                    <Border
+                        Margin="-2"
+                        BorderBrush="#66FF3B30"
+                        BorderThickness="4"
+                        CornerRadius="6"
+                        IsHitTestVisible="False"
+                        Visibility="{x:Bind IsLocalMissing, Converter={StaticResource BoolToVisibility}}"/>
+
                     <Border
                         HorizontalAlignment="Left"
                         VerticalAlignment="Bottom"
@@ -236,6 +251,21 @@
                             FailedTitle="{x:Bind FileName, Mode=OneTime}"
                             Source="{x:Bind Thumbnail, Mode=OneWay}"
                             State="{x:Bind ThumbnailState, Mode=OneWay}"/>
+
+                        <!-- 本地文件缺失标记：收藏条目关联不到索引行时叠加红色描边与半透明外晕，不拦截交互。 -->
+                        <Border
+                            BorderBrush="#FFE53935"
+                            BorderThickness="2"
+                            CornerRadius="4"
+                            IsHitTestVisible="False"
+                            Visibility="{x:Bind IsLocalMissing, Converter={StaticResource BoolToVisibility}}"/>
+                        <Border
+                            Margin="-2"
+                            BorderBrush="#66FF3B30"
+                            BorderThickness="4"
+                            CornerRadius="6"
+                            IsHitTestVisible="False"
+                            Visibility="{x:Bind IsLocalMissing, Converter={StaticResource BoolToVisibility}}"/>
 
                         <Border
                             HorizontalAlignment="Left"

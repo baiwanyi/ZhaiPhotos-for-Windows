@@ -23,6 +23,7 @@ public sealed class MediaMetadataBackfillTests : IDisposable
 {
     private readonly string _databasePath;
     private readonly SqliteMediaItemRepository _repository;
+    private readonly SqliteFavoriteRepository _favorites;
 
     /// <summary>创建临时数据库并完成迁移。</summary>
     public MediaMetadataBackfillTests()
@@ -35,6 +36,7 @@ public sealed class MediaMetadataBackfillTests : IDisposable
         var initializer = new SqliteDatabaseInitializer(_databasePath);
         initializer.Initialize();
         _repository = new SqliteMediaItemRepository(initializer.ConnectionString);
+        _favorites = new SqliteFavoriteRepository(initializer.ConnectionString);
     }
 
     /// <summary>清理临时数据库及其 WAL 附属文件。</summary>
@@ -192,7 +194,7 @@ public sealed class MediaMetadataBackfillTests : IDisposable
         await _repository.UpsertBatchAsync([CreateItem("D:\\Lib\\a.jpg")]);
 
         var all = await _repository.QueryAsync(new MediaQuery());
-        await _repository.SetFavoriteAsync([all[0].Id], true);
+        await _favorites.SetFavoriteAsync([all[0].ContentHash!], true);
 
         var probe = new StubProbe(new Dictionary<string, MediaMetadataProbeResult?>
         {
@@ -243,7 +245,8 @@ public sealed class MediaMetadataBackfillTests : IDisposable
         FileSize = 1024,
         CreatedUtc = DateTimeOffset.UnixEpoch,
         ModifiedUtc = DateTimeOffset.UnixEpoch,
-        IndexedUtc = DateTimeOffset.UnixEpoch
+        IndexedUtc = DateTimeOffset.UnixEpoch,
+        ContentHash = ("hash:" + path).ToLowerInvariant()
     };
 
     /// <summary>按路径返回预设探测结果的桩；未登记的路径一律视为探测失败。</summary>

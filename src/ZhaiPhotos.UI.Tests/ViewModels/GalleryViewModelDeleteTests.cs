@@ -59,10 +59,10 @@ public sealed class GalleryViewModelDeleteTests
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+        public Task<IReadOnlyList<(long Id, string Path, string? ContentHash)>> GetIdPathHashesByPathsAsync(
             IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<(long Id, string Path)>>(
-                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path))]);
+            Task.FromResult<IReadOnlyList<(long Id, string Path, string? ContentHash)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path, i.ContentHash))]);
 
         public Task DeleteByIdsAsync(IReadOnlyList<long> ids, CancellationToken cancellationToken = default)
         {
@@ -78,10 +78,6 @@ public sealed class GalleryViewModelDeleteTests
                 .ToList();
             return Task.FromResult<IReadOnlyList<MediaItem>>(matched);
         }
-
-        public Task SetFavoriteAsync(
-            IReadOnlyList<long> ids, bool isFavorite, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
 
         public Task<MediaItem?> GetAtOffsetAsync(
             MediaKind? kind, int offset, CancellationToken cancellationToken = default) =>
@@ -103,6 +99,58 @@ public sealed class GalleryViewModelDeleteTests
         public Task UpdateMetadataBatchAsync(
             IReadOnlyList<MediaMetadataUpdate> updates,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
+            int limit, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([]);
+
+        public Task UpdateHashBatchAsync(
+            IReadOnlyList<(long Id, string? ContentHash, string? QuickHash)> updates,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>
+            GetHashStatesByPathsAsync(
+                IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Path, i.FileSize, i.ModifiedUtc, i.ContentHash, i.QuickHash))]);
+    }
+
+    /// <summary>独立收藏仓储桩：删除链路只查询保留收藏的指纹，默认无收藏。</summary>
+    private sealed class StubFavoriteRepository : IFavoriteRepository
+    {
+        public Task SetFavoriteAsync(
+            IReadOnlyList<string> contentHashes, bool isFavorite, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task<bool> IsFavoriteAsync(string contentHash, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<IReadOnlySet<string>> GetFavoriteHashesAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        public Task<IReadOnlyList<string>> GetAllFavoriteHashesAsync(
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
+
+        public Task<IReadOnlyList<(string QuickHash, string ContentHash)>> GetContentHashesByQuickHashesAsync(
+            IReadOnlyList<string> quickHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(string QuickHash, string ContentHash)>>([]);
+
+        public Task<int> FillMissingQuickHashesAsync(
+            Func<string, string?> quickHasher, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+
+        public Task<IReadOnlyList<FavoriteEntry>> QueryAsync(
+            FavoriteQuery query, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<FavoriteEntry>>([]);
+
+        public Task<int> CountByQueryAsync(FavoriteQuery query, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+
+        public Task<int> MigrateLegacyFavoritesAsync(
+            Func<string, string?> contentHasher, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     /// <summary>回收站服务桩：按预置队列逐个返回成败，记录发送路径。</summary>
@@ -136,16 +184,17 @@ public sealed class GalleryViewModelDeleteTests
         public Task DeleteAsync(long id, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task SetMembershipAsync(
-            long groupId, IReadOnlyList<long> mediaIds, bool isMember,
+            long groupId, IReadOnlyList<string> contentHashes, bool isMember,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task ClearMembershipAsync(IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default) =>
+        public Task ClearMembershipAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-            IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyDictionary<long, IReadOnlyList<long>>>(
-                new Dictionary<long, IReadOnlyList<long>>());
+        public Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, IReadOnlyList<long>>>(
+                new Dictionary<string, IReadOnlyList<long>>(StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>缩略图服务桩：无位图产物，记录被清理的缓存路径。</summary>
@@ -154,18 +203,19 @@ public sealed class GalleryViewModelDeleteTests
         // 本文件不含淘汰链路用例：显式空访问器避免 CS0067 未使用事件告警。
         public event Action<string>? ThumbnailEvicted { add { } remove { } }
 
-        public List<(long Id, string Path)> InvalidatedPaths { get; } = [];
+        public List<(long Id, string? ContentHash, string Path)> InvalidatedPaths { get; } = [];
 
         public double RasterizationScale { get; set; } = 1.0;
 
         public Task<Microsoft.UI.Xaml.Media.Imaging.BitmapImage?> GetThumbnailAsync(
-            long mediaId, string path, int size, bool highPriority = false,
+            long mediaId, string? contentHash, string path, int size, bool highPriority = false,
             CancellationToken cancellationToken = default) =>
             Task.FromResult<Microsoft.UI.Xaml.Media.Imaging.BitmapImage?>(null);
 
         public void Release(string path) { }
 
-        public void Invalidate(long mediaId, string path) => InvalidatedPaths.Add((mediaId, path));
+        public void Invalidate(long mediaId, string? contentHash, string path) =>
+            InvalidatedPaths.Add((mediaId, contentHash, path));
 
         public Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default) =>
@@ -213,18 +263,21 @@ public sealed class GalleryViewModelDeleteTests
         Id = id,
         Path = $"D:\\Lib\\{id}.jpg",
         FileName = $"{id}.jpg",
-        Kind = MediaKind.Image
+        Kind = MediaKind.Image,
+        ContentHash = "hash:" + id
     };
 
     private static GalleryViewModel CreateViewModel(
         InMemoryMediaItemRepository repository,
-        ScriptedRecycleBin recycleBin)
+        ScriptedRecycleBin recycleBin,
+        StubThumbnailService? thumbnails = null)
     {
         repository.Items.AddRange(Enumerable.Range(1, 5).Select(CreateMedia));
         return new GalleryViewModel(
             repository,
+            new StubFavoriteRepository(),
             new StubFavoriteGroupRepository(),
-            new StubThumbnailService(),
+            thumbnails ?? new StubThumbnailService(),
             recycleBin,
             new InlineDispatcherQueue());
     }
@@ -328,20 +381,14 @@ public sealed class GalleryViewModelDeleteTests
     {
         var repository = new InMemoryMediaItemRepository();
         var thumbnails = new StubThumbnailService();
-        var viewModel = new GalleryViewModel(
-            repository,
-            new StubFavoriteGroupRepository(),
-            thumbnails,
-            new ScriptedRecycleBin(true, true),
-            new InlineDispatcherQueue());
+        var viewModel = CreateViewModel(repository, new ScriptedRecycleBin(true, true), thumbnails);
 
-        repository.Items.AddRange(Enumerable.Range(1, 5).Select(CreateMedia));
         await viewModel.ReloadAsync();
 
         var targets = viewModel.Items.Take(2).ToList();
         var expected = targets
-            .Select(i => (i.Item.Id, i.Item.Path))
-            .OrderBy(pair => pair.Path)
+            .Select(i => (i.Item.Id, i.Item.ContentHash, i.Item.Path))
+            .OrderBy(entry => entry.Path)
             .ToList();
 
         await viewModel.DeleteFilesAsync(targets);

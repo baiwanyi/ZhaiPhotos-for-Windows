@@ -19,7 +19,7 @@ public sealed record SchemaMigration(int Version, IReadOnlyList<string> Statemen
 public static class SchemaMigrations
 {
     /// <summary>当前最新版本号。</summary>
-    public const int CurrentVersion = 10;
+    public const int CurrentVersion = 12;
 
     /// <summary>全部迁移脚本，按版本号升序。</summary>
     public static IReadOnlyList<SchemaMigration> All { get; } =
@@ -33,7 +33,9 @@ public static class SchemaMigrations
         new SchemaMigration(7, SchemaV7.Statements),
         new SchemaMigration(8, SchemaV8.Statements),
         new SchemaMigration(9, SchemaV9.Statements),
-        new SchemaMigration(10, SchemaV10.Statements)
+        new SchemaMigration(10, SchemaV10.Statements),
+        new SchemaMigration(11, SchemaV11.Statements),
+        new SchemaMigration(12, SchemaV12.Statements)
     ];
 }
 
@@ -318,5 +320,67 @@ public static class SchemaV10
         "CREATE INDEX IF NOT EXISTS ix_media_item_categories_category ON media_item_categories(category_id);",
         "DROP INDEX IF EXISTS ix_media_items_category;",
         "ALTER TABLE media_items DROP COLUMN category_id;"
+    ];
+}
+
+/// <summary>Schema v11：收藏独立成表并以内容指纹为身份。</summary>
+public static class SchemaV11
+{
+    /// <summary>v11 的全部变更语句。</summary>
+    /// <remarks>
+    /// media_items 新增 content_hash（全文件 SHA-256，允许重复以承载同内容多副本）；
+    /// favorites 以 content_hash 为主键并保存展示快照，删除 media_items 不影响收藏；
+    /// 旧 favorite_group_items 按其 media_id 关联改名为 legacy_favorite_group_items，
+    /// 由应用层在指纹回填后迁移到新表（新表按 content_hash 关联分组），迁移完成即删除旧表；
+    /// 旧 media_items.is_favorite 列保留至迁移完成后废弃，不再参与读写。
+    /// </remarks>
+    public static IReadOnlyList<string> Statements { get; } =
+    [
+        "ALTER TABLE media_items ADD COLUMN content_hash TEXT NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_media_items_content_hash ON media_items(content_hash);",
+
+        """
+        CREATE TABLE IF NOT EXISTS favorites (
+            content_hash TEXT    PRIMARY KEY,
+            created_utc  TEXT    NOT NULL,
+            file_name    TEXT    NOT NULL DEFAULT '',
+            last_path    TEXT    NOT NULL DEFAULT '',
+            kind         INTEGER NOT NULL DEFAULT 0,
+            file_size    INTEGER NOT NULL DEFAULT 0,
+            width        INTEGER NULL,
+            height       INTEGER NULL,
+            taken_utc    TEXT    NULL
+        );
+        """,
+
+        "DROP INDEX IF EXISTS ix_favorite_group_items_group;",
+        "ALTER TABLE favorite_group_items RENAME TO legacy_favorite_group_items;",
+
+        """
+        CREATE TABLE IF NOT EXISTS favorite_group_items (
+            content_hash TEXT    NOT NULL REFERENCES favorites(content_hash) ON DELETE CASCADE,
+            group_id     INTEGER NOT NULL REFERENCES favorite_groups(id)  ON DELETE CASCADE,
+            added_utc    TEXT    NOT NULL,
+            PRIMARY KEY (content_hash, group_id)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_favorite_group_items_group ON favorite_group_items(group_id);"
+    ];
+}
+
+/// <summary>Schema v12：两级内容指纹——快速采样指纹用于索引与候选预筛，全量指纹仅作收藏确认。</summary>
+public static class SchemaV12
+{
+    /// <summary>v12 的全部变更语句。</summary>
+    /// <remarks>
+    /// media_items.quick_hash 为采样指纹（大小 + 头/中/尾各 64KB），扫描时对所有文件计算，
+    /// 用于收藏候选预筛；favorites.quick_hash 保存收藏时的同一采样指纹，使重新索引到新目录的
+    /// 文件可先按采样指纹命中候选，再仅对候选计算全量 SHA-256 确认关联。
+    /// </remarks>
+    public static IReadOnlyList<string> Statements { get; } =
+    [
+        "ALTER TABLE media_items ADD COLUMN quick_hash TEXT NULL;",
+        "CREATE INDEX IF NOT EXISTS ix_media_items_quick_hash ON media_items(quick_hash);",
+        "ALTER TABLE favorites ADD COLUMN quick_hash TEXT NULL;"
     ];
 }

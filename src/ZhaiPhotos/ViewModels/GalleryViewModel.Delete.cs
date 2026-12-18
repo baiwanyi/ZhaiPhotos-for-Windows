@@ -114,7 +114,7 @@ public sealed partial class GalleryViewModel
         CancellationToken token)
     {
         var deletedPaths = new List<string>(targets.Count);
-        var deletedMedia = new List<(long Id, string Path)>(targets.Count);
+        var deletedMedia = new List<(long Id, string? ContentHash, string Path)>(targets.Count);
         var deleted = 0;
         var failed = 0;
         var cancelled = false;
@@ -145,7 +145,7 @@ public sealed partial class GalleryViewModel
             {
                 deleted++;
                 deletedPaths.Add(item.Item.Path);
-                deletedMedia.Add((item.Item.Id, item.Item.Path));
+                deletedMedia.Add((item.Item.Id, item.Item.ContentHash, item.Item.Path));
 
                 // 先取消在途解码再移除：条目一旦离开集合，解码任务无从取消，会白占信号量槽位。
                 // 绑定属性的赋值统一入 UI 队列：EnqueueAsync 的延续落在线程池线程（见 ExecuteLoadAsync）。
@@ -175,12 +175,25 @@ public sealed partial class GalleryViewModel
             await _mediaItems.DeleteByPathsAsync(deletedPaths, CancellationToken.None);
 
             // 缩略图缓存随文件一并失效：源文件已进回收站，残留条目只会空占 2GB LRU 配额。
+            // 例外：已收藏条目的缓存必须保留——收藏独立于索引，缺失收藏仍靠这份缩略图展示并标红框。
             // 逐条 Invalidate 含同步文件删除，放线程池避免批量删除时阻塞界面。
+            var deletedHashes = deletedMedia
+                .Where(entry => !string.IsNullOrWhiteSpace(entry.ContentHash))
+                .Select(entry => entry.ContentHash!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var favoriteHashes = await _favorites.GetFavoriteHashesAsync(deletedHashes, CancellationToken.None);
+
             await Task.Run(() =>
             {
-                foreach (var (id, path) in deletedMedia)
+                foreach (var (id, contentHash, path) in deletedMedia)
                 {
-                    _thumbnails.Invalidate(id, path);
+                    if (!string.IsNullOrWhiteSpace(contentHash) && favoriteHashes.Contains(contentHash))
+                    {
+                        continue;
+                    }
+
+                    _thumbnails.Invalidate(id, contentHash, path);
                 }
             }, CancellationToken.None);
 
@@ -202,19 +215,21 @@ public sealed partial class GalleryViewModel
     /// <remarks>
     /// 与删除链路的分工：删除先把文件移入回收站再清索引，本方法只清索引、不动文件。
     /// 分页游标不回退（与删除链路一致）：界面集合收缩后，增量分页仍按数据库侧累计数推进。
-    /// 分组关联随条目行由数据库外键的 ON DELETE CASCADE 一并清除，无需另发语句。
+    /// 收藏与分组归属按内容指纹独立存在，删除索引行不会清除收藏，条目在收藏视图转为缺失状态；
+    /// 缺少索引行的缺失收藏条目（主键 0）不参与移除，避免界面与库不一致。
     /// 若文件此后恢复可用，下一次刷新库会把它重新索引回来——调用方必须向用户说明该语义。
     /// </remarks>
     public async Task<int> RemoveRecordsAsync(IReadOnlyList<MediaItemViewModel> items)
     {
         ArgumentNullException.ThrowIfNull(items);
 
-        if (items.Count == 0)
+        var targets = items.Where(item => item.Id > 0).ToList();
+
+        if (targets.Count == 0)
         {
             return 0;
         }
 
-        var targets = items.ToList();
         var ids = targets.Select(item => item.Id).ToList();
 
         // 先写库再收界面集合：写库失败时不收集合，界面与库保持一致（异常向上抛给调用方提示）。

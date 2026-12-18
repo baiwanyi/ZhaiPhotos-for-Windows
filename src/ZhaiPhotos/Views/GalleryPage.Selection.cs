@@ -203,7 +203,13 @@ public sealed partial class GalleryPage
             return;
         }
 
-        var byMedia = await FavoriteGroups.GetGroupIdsByMediaAsync(selection.Select(i => i.Id).ToList());
+        var hashes = selection
+            .Select(i => i.ContentHash)
+            .Where(hash => !string.IsNullOrWhiteSpace(hash))
+            .Select(hash => hash!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var byHash = await FavoriteGroups.GetGroupIdsByHashesAsync(hashes);
 
         _isApplyingGroupSelection = true;
 
@@ -213,13 +219,13 @@ public sealed partial class GalleryPage
 
             foreach (var group in FavoriteGroups.Groups)
             {
-                var members = byMedia.Values.Count(ids => ids.Contains(group.Id));
+                var members = byHash.Values.Count(ids => ids.Contains(group.Id));
 
                 GroupOptions.Add(new FavoriteGroupOption
                 {
                     GroupId = group.Id,
                     Name = group.Name,
-                    IsChecked = members == selection.Count
+                    IsChecked = hashes.Count > 0 && members == hashes.Count
                 });
             }
         }

@@ -85,6 +85,13 @@ public partial class App : Application
         initializer.Initialize();
 
         Services = ConfigureServices(initializer.ConnectionString);
+
+        // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，需要同步完成，
+        // 否则首屏打开收藏夹读到的仍是空收藏；迁移只对旧收藏条目计算内容指纹。
+        Services.GetRequiredService<IFavoriteRepository>()
+            .MigrateLegacyFavoritesAsync(MediaContentHasher.TryComputeHash)
+            .GetAwaiter()
+            .GetResult();
     }
 
     // —— 按钮悬停 / 按下底色（全应用统一管理入口） ——
@@ -233,6 +240,23 @@ public partial class App : Application
         catch (Exception)
         {
             // 音乐库加载失败仅影响短片页背景音乐，静默降级。
+        }
+
+        // 存量内容指纹后台回填：升级后普通条目 content_hash 为空，补算后才能参与收藏与缩略图跨目录关联；
+        // 内部自带批间节流与批次数上限，循环推进直到全部完成，失败静默（下次启动续跑）。
+        _ = RunHashBackfillAsync();
+    }
+
+    /// <summary>后台补齐存量条目的内容指纹，失败静默留待下次启动续跑。</summary>
+    private static async Task RunHashBackfillAsync()
+    {
+        try
+        {
+            await Services.GetRequiredService<MediaHashBackfillService>().BackfillAllAsync(maxBatches: int.MaxValue);
+        }
+        catch (Exception)
+        {
+            // 指纹回填为后台旁路任务：读取失败或取消均不影响主流程，未完成部分下次启动续跑。
         }
     }
 
@@ -414,6 +438,21 @@ public partial class App : Application
         }
     }
 
+    /// <summary>构造收藏缩略图豁免键提供器：把收藏内容指纹转换为磁盘缓存键（h{hash}）。</summary>
+    /// <param name="services">服务提供器；延迟解析收藏仓储，避免注册阶段产生依赖环。</param>
+    private static Func<IReadOnlySet<string>> CreatePinnedThumbnailKeyProvider(IServiceProvider services) => () =>
+    {
+        var hashes = services.GetRequiredService<IFavoriteRepository>()
+            .GetAllFavoriteHashesAsync()
+            .GetAwaiter()
+            .GetResult();
+
+        return hashes
+            .Where(hash => !string.IsNullOrWhiteSpace(hash))
+            .Select(hash => $"h{hash.Trim().ToLowerInvariant()}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    };
+
     /// <summary>注册全部服务、视图模型与页面。</summary>
     /// <param name="connectionString">数据库连接字符串。</param>
     private static ServiceProvider ConfigureServices(string connectionString)
@@ -433,9 +472,11 @@ public partial class App : Application
 
         // 缩略图磁盘缓存：LRU 2 GB。有损成品按 JPEG 编码（约 30–80 KB/条），容量由两千余条提升到数万条；
         // PNG 源仍保留无损编码。命中即跳过全量解码。
-        services.AddSingleton<IThumbnailDiskCache>(_ => new ThumbnailDiskCache(
+        // 收藏条目的缩略图永久豁免驱逐与清理：通过提供器按收藏内容指纹（h{hash}）识别。
+        services.AddSingleton<IThumbnailDiskCache>(sp => new ThumbnailDiskCache(
             AppPaths.ThumbnailCacheDirectory,
-            2L * 1024 * 1024 * 1024));
+            2L * 1024 * 1024 * 1024,
+            CreatePinnedThumbnailKeyProvider(sp)));
 
         services.AddSingleton<IThumbnailService, ThumbnailService>();
         services.AddSingleton<IImageMetadataReader, ImageMetadataReader>();
@@ -445,6 +486,7 @@ public partial class App : Application
         services.AddSingleton<ICategoryRepository>(_ => new SqliteCategoryRepository(connectionString));
         services.AddSingleton<ICategoryRuleRepository>(_ => new SqliteCategoryRuleRepository(connectionString));
         services.AddSingleton<IMusicTrackRepository>(_ => new SqliteMusicTrackRepository(connectionString));
+        services.AddSingleton<IFavoriteRepository>(_ => new SqliteFavoriteRepository(connectionString));
         services.AddSingleton<IFavoriteGroupRepository>(_ => new SqliteFavoriteGroupRepository(connectionString));
         services.AddSingleton<IAppVersionProvider, AppVersionProvider>();
         services.AddSingleton<IUserDataBackupService>(sp => new SqliteUserDataBackupService(
@@ -459,6 +501,7 @@ public partial class App : Application
         services.AddSingleton<MediaIndexingService>();
         services.AddSingleton<IMediaMetadataProbe, MediaMetadataProbe>();
         services.AddSingleton<MediaMetadataBackfillService>();
+        services.AddSingleton<MediaHashBackfillService>();
 
         // Web 服务器不再注册为 DI 单例：端口/密码/网卡变更后必须「停旧实例 + 建新实例」，
         // 而单例被 Dispose 之后再解析只会拿回同一个已释放对象（StartAsync 抛 ObjectDisposedException），
@@ -469,8 +512,10 @@ public partial class App : Application
         services.AddSingleton(sp => new SettingsViewModel(
             sp.GetRequiredService<ILibraryFolderRepository>(),
             sp.GetRequiredService<IMediaItemRepository>(),
+            sp.GetRequiredService<IFavoriteRepository>(),
             sp.GetRequiredService<MediaIndexingService>(),
             sp.GetRequiredService<MediaMetadataBackfillService>(),
+            sp.GetRequiredService<MediaHashBackfillService>(),
             sp.GetRequiredService<ISettingsService>(),
             sp.GetRequiredService<IMusicLibraryService>(),
             sp.GetRequiredService<IThumbnailService>(),

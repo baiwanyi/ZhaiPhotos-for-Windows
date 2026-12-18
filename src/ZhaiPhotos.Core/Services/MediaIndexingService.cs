@@ -1,10 +1,12 @@
 /**
  * 媒体库索引服务：把本地文件夹中的图片与视频扫描入库，并与既有索引做对账。
- * 职责：枚举受支持文件、批量写入索引、移除已失效记录、更新扫描源的最后扫描时间。
+ * 职责：枚举受支持文件、批量写入索引（含全文件 SHA-256 内容指纹）、移除已失效记录、更新扫描源的最后扫描时间。
  * 复用约定：目录枚举经 IMediaFileEnumerator 注入（默认实现走 System.IO.EnumerationOptions），
- *          便于测试替换；时间统一取自注入的 TimeProvider，便于测试。
+ *          便于测试替换；时间统一取自注入的 TimeProvider，便于测试；
+ *          指纹统一经 MediaContentHasher 计算，供独立收藏表按内容跨目录关联。
  * 关键约束：枚举必须跳过重解析点（符号链接与目录联接），否则会遇到目录环或读取到库外内容；
  *          对账须在本次扫描全部写入完成后进行，中途失败不得触发删除，以防数据丢失；
+ *          删除索引行不清理收藏与分组（收藏按内容指纹独立存在，删除后收藏转为缺失状态）；
  *          【对账误删防护】枚举期间出现不可访问目录时，本次扫描一律不执行对账删除——
  *          目录不可访问会让其子树的条目从「本次发现集合」中缺席，此时对账会把这些仍然存在
  *          的条目误判为失效并连带删除收藏、分类与分组关系，属不可逆损失；
@@ -55,6 +57,7 @@ public sealed class MediaIndexingService
     private readonly TimeProvider _timeProvider;
     private readonly IMediaFileEnumerator _fileEnumerator;
     private readonly TimeSpan _throttleMaxDelay;
+    private readonly IFavoriteRepository? _favorites;
 
     /// <summary>初始化索引服务。</summary>
     /// <param name="mediaItems">媒体条目仓储。</param>
@@ -62,12 +65,14 @@ public sealed class MediaIndexingService
     /// <param name="timeProvider">时间提供器；为空时使用系统时间。</param>
     /// <param name="fileEnumerator">文件枚举器；为空时使用真实文件系统实现，仅供测试注入。</param>
     /// <param name="throttleMaxDelay">规模化扫描的单批让出上限；为空时用默认值，<see cref="TimeSpan.Zero"/> 表示关闭节流（仅测试使用）。</param>
+    /// <param name="favorites">收藏仓储；提供时用于按快速采样指纹预筛收藏候选并确认全量指纹（可为 null 跳过候选确认）。</param>
     public MediaIndexingService(
         IMediaItemRepository mediaItems,
         ILibraryFolderRepository libraryFolders,
         TimeProvider? timeProvider = null,
         IMediaFileEnumerator? fileEnumerator = null,
-        TimeSpan? throttleMaxDelay = null)
+        TimeSpan? throttleMaxDelay = null,
+        IFavoriteRepository? favorites = null)
     {
         ArgumentNullException.ThrowIfNull(mediaItems);
         ArgumentNullException.ThrowIfNull(libraryFolders);
@@ -77,6 +82,7 @@ public sealed class MediaIndexingService
         _timeProvider = timeProvider ?? TimeProvider.System;
         _fileEnumerator = fileEnumerator ?? FileSystemMediaFileEnumerator.Instance;
         _throttleMaxDelay = throttleMaxDelay ?? DefaultThrottleMaxDelay;
+        _favorites = favorites;
     }
 
     /// <summary>扫描指定扫描源并同步索引。</summary>
@@ -159,13 +165,15 @@ public sealed class MediaIndexingService
     }
 
     /// <summary>写入一批条目、上报进度并清空批次，返回本批写入条数。</summary>
-    /// <remarks>满批与尾批共用本方法，避免「写库 + 计数 + 清空 + 上报」两处漂移。</remarks>
+    /// <remarks>满批与尾批共用本方法，避免「写库 + 计数 + 清空 + 上报」两处漂移。
+    /// 写入前统一计算内容指纹，供独立收藏表按内容跨目录关联；单条读取失败保持 null，不阻断索引。</remarks>
     private async Task<int> FlushBatchAsync(
         List<MediaItem> batch,
         IProgress<IndexingProgress>? progress,
         int indexedBefore,
         CancellationToken cancellationToken)
     {
+        await FillContentHashesAsync(batch, cancellationToken).ConfigureAwait(false);
         await _mediaItems.UpsertBatchAsync(batch, cancellationToken).ConfigureAwait(false);
 
         var written = batch.Count;
@@ -173,6 +181,175 @@ public sealed class MediaIndexingService
         progress?.Report(new IndexingProgress(indexedBefore + written));
 
         return written;
+    }
+
+    /// <summary>为本批条目填充指纹：所有文件只算快速采样指纹；仅命中收藏候选的条目才计算全量 SHA-256。</summary>
+    /// <remarks>
+    /// 两级策略：扫描只计算快速采样指纹（大小 + 头/中/尾各 64KB），以极低读取成本建立候选预筛能力；
+    /// 全量内容指纹只在快速指纹命中收藏表候选时计算并确认，确认后写回 content_hash 供收藏视图自动关联。
+    /// 未变化的文件（路径 + 大小 + 修改时间一致）直接复用库中已有的快速/全量指纹，不重新读盘。
+    /// </remarks>
+    private async Task FillContentHashesAsync(List<MediaItem> batch, CancellationToken cancellationToken)
+    {
+        var pending = new List<int>();
+
+        for (var index = 0; index < batch.Count; index++)
+        {
+            if (batch[index].ContentHash is null || batch[index].QuickHash is null)
+            {
+                pending.Add(index);
+            }
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        var existing = await _mediaItems
+            .GetHashStatesByPathsAsync(
+                [.. pending.Select(index => batch[index].Path)],
+                cancellationToken)
+            .ConfigureAwait(false);
+        var stateByPath = existing.ToDictionary(state => state.Path, StringComparer.OrdinalIgnoreCase);
+        var toComputeQuick = new List<int>();
+
+        foreach (var index in pending)
+        {
+            var item = batch[index];
+
+            if (stateByPath.TryGetValue(item.Path, out var state)
+                && state.FileSize == item.FileSize
+                && state.ModifiedUtc == item.ModifiedUtc)
+            {
+                var quickHash = item.QuickHash ?? state.QuickHash;
+                var contentHash = item.ContentHash ?? state.ContentHash;
+
+                if (!string.IsNullOrWhiteSpace(quickHash) || !string.IsNullOrWhiteSpace(contentHash))
+                {
+                    batch[index] = item with
+                    {
+                        QuickHash = string.IsNullOrWhiteSpace(quickHash) ? item.QuickHash : quickHash,
+                        ContentHash = string.IsNullOrWhiteSpace(contentHash) ? item.ContentHash : contentHash
+                    };
+                }
+            }
+
+            if (batch[index].QuickHash is null)
+            {
+                toComputeQuick.Add(index);
+            }
+        }
+
+        if (toComputeQuick.Count > 0)
+        {
+            var quickHashes = new string?[toComputeQuick.Count];
+
+            await Parallel.ForAsync(
+                0,
+                toComputeQuick.Count,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 2,
+                    CancellationToken = cancellationToken
+                },
+                (offset, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    quickHashes[offset] = MediaContentHasher.TryComputeQuickHash(batch[toComputeQuick[offset]].Path);
+                    return ValueTask.CompletedTask;
+                }).ConfigureAwait(false);
+
+            for (var offset = 0; offset < toComputeQuick.Count; offset++)
+            {
+                var index = toComputeQuick[offset];
+                batch[index] = batch[index] with { QuickHash = quickHashes[offset] };
+            }
+        }
+
+        if (_favorites is null)
+        {
+            return;
+        }
+
+        // 收藏候选确认：仅快速指纹命中收藏表的条目才需要全文件 SHA-256，避免对普通文件全量读盘。
+        var candidateQuickHashes = batch
+            .Where(item => item.ContentHash is null && !string.IsNullOrWhiteSpace(item.QuickHash))
+            .Select(item => item.QuickHash!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (candidateQuickHashes.Count == 0)
+        {
+            return;
+        }
+
+        var candidates = await _favorites
+            .GetContentHashesByQuickHashesAsync(candidateQuickHashes, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        var contentsByQuick = candidates.ToLookup(
+            pair => pair.QuickHash,
+            pair => pair.ContentHash,
+            StringComparer.OrdinalIgnoreCase);
+
+        var toConfirm = new List<int>();
+
+        for (var index = 0; index < batch.Count; index++)
+        {
+            if (batch[index].ContentHash is null
+                && !string.IsNullOrWhiteSpace(batch[index].QuickHash)
+                && contentsByQuick.Contains(batch[index].QuickHash!))
+            {
+                toConfirm.Add(index);
+            }
+        }
+
+        if (toConfirm.Count == 0)
+        {
+            return;
+        }
+
+        var confirmedHashes = new string?[toConfirm.Count];
+
+        await Parallel.ForAsync(
+            0,
+            toConfirm.Count,
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = 2,
+                CancellationToken = cancellationToken
+            },
+            (offset, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                confirmedHashes[offset] = MediaContentHasher.TryComputeHash(batch[toConfirm[offset]].Path);
+                return ValueTask.CompletedTask;
+            }).ConfigureAwait(false);
+
+        for (var offset = 0; offset < toConfirm.Count; offset++)
+        {
+            var index = toConfirm[offset];
+            var item = batch[index];
+            var fullHash = confirmedHashes[offset];
+
+            if (fullHash is null)
+            {
+                continue;
+            }
+
+            // 只有全量指纹与收藏候选真正一致才写回：采样碰撞的文件不会被误关联。
+            if (contentsByQuick[item.QuickHash!].Any(hash =>
+                    string.Equals(hash, fullHash, StringComparison.OrdinalIgnoreCase)))
+            {
+                batch[index] = item with { ContentHash = fullHash };
+            }
+        }
     }
 
     /// <summary>由文件信息构造媒体条目。</summary>

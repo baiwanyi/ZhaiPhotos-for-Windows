@@ -116,12 +116,16 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     }
 
     [Fact]
-    public async Task 源文件被删除后_TryGetAsync_未命中()
+    public async Task 源文件被删除后_TryGetAsync_命中且保留缓存()
     {
         var cache = await CreateFilledCacheAsync();
         File.Delete(_sourcePath);
 
-        Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
+        // 缺失的收藏条目依赖既有缓存展示缩略图：源文件不存在时不得判失效或删除条目。
+        var payload = await cache.TryGetAsync(CacheKey, _sourcePath, 256);
+
+        Assert.NotNull(payload);
+        Assert.NotEmpty(EnumerateEntries());
     }
 
     [Fact]
@@ -166,6 +170,43 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
 
         Assert.Null(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
         Assert.NotNull(await cache.TryGetAsync(secondKey, secondPath, 256));
+    }
+
+    [Fact]
+    public async Task 超出容量_受保护条目永久豁免驱逐()
+    {
+        // 单条 16 + 20 = 36 字节；容量 46：写入第二条触发驱逐到 41 以下。
+        var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
+        var cache = new ThumbnailDiskCache(_directory, 46, () => pinnedKeys);
+
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+
+        var pinnedEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
+        File.SetLastWriteTimeUtc(pinnedEntry, DateTime.UtcNow.AddHours(-2));
+
+        const string otherKey = "m43";
+        var otherPath = Path.Combine(_directory, "other.jpg");
+        File.WriteAllBytes(otherPath, new byte[64]);
+
+        await cache.StoreAsync(otherKey, otherPath, 256, _payload);
+
+        // 受保护条目比未保护条目更旧，但必须跳过驱逐；容量不足只删除未收藏条目。
+        Assert.NotNull(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
+        Assert.Null(await cache.TryGetAsync(otherKey, otherPath, 256));
+    }
+
+    [Fact]
+    public async Task Invalidate_受保护条目_保留缓存条目()
+    {
+        var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
+        var cache = new ThumbnailDiskCache(_directory, 1024, () => pinnedKeys);
+
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+
+        cache.Invalidate(CacheKey);
+
+        Assert.NotNull(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
+        Assert.NotEmpty(EnumerateEntries());
     }
 
     [Fact]

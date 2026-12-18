@@ -3,7 +3,8 @@
  * 职责：实现批量 Upsert、分页与随机游标查询、目录前缀对账、按路径与主键删除、
  *      收藏批量更新、计数与元数据回填队列的读写。
  * 复用约定：全部使用参数化查询；时间以 ISO8601 往返格式文本存取；每次操作独立连接并依赖连接池。
- * 关键约束：Upsert 的冲突更新子句必须排除 is_favorite、rating，否则用户收藏会被扫描覆盖；
+ * 关键约束：Upsert 的冲突更新子句必须排除 rating，否则用户评分会被扫描覆盖；
+ *          content_hash 为全文件内容指纹，收藏状态由 favorites 表按指纹派生，删除索引行不清理收藏；
  *          分类归属存于 media_item_categories 关联表，筛选走 EXISTS 避免多分类导致重复条目，
  *          条目删除须显式清理关联行（不依赖外键级联开关）；
  *          目录前缀查询使用 LIKE + ESCAPE，目录名中的 %、_、\ 必须先转义，否则会误命中并导致对账误删；
@@ -29,11 +30,11 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         INSERT INTO media_items (
             path, file_name, directory, kind, file_size,
             created_utc, modified_utc, indexed_utc, taken_utc,
-            width, height, duration_ms)
+            width, height, duration_ms, content_hash, quick_hash)
         VALUES (
             @path, @file_name, @directory, @kind, @file_size,
             @created_utc, @modified_utc, @indexed_utc, @taken_utc,
-            @width, @height, @duration_ms)
+            @width, @height, @duration_ms, @content_hash, @quick_hash)
         ON CONFLICT(path) DO UPDATE SET
             file_name    = excluded.file_name,
             directory    = excluded.directory,
@@ -45,16 +46,21 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             taken_utc    = excluded.taken_utc,
             width        = COALESCE(excluded.width, media_items.width),
             height       = COALESCE(excluded.height, media_items.height),
-            duration_ms  = COALESCE(excluded.duration_ms, media_items.duration_ms);
+            duration_ms  = COALESCE(excluded.duration_ms, media_items.duration_ms),
+            content_hash = COALESCE(excluded.content_hash, media_items.content_hash),
+            quick_hash   = COALESCE(excluded.quick_hash, media_items.quick_hash);
         """;
 
     private const string SelectColumns = """
         SELECT id, path, file_name, directory, kind, file_size,
                created_utc, modified_utc, indexed_utc, taken_utc,
-               width, height, duration_ms, is_favorite, rating, random_rank,
+               width, height, duration_ms,
+               EXISTS (SELECT 1 FROM favorites AS fav WHERE fav.content_hash = media_items.content_hash),
+               rating, random_rank,
                (SELECT GROUP_CONCAT(mc.category_id)
                   FROM media_item_categories AS mc
-                 WHERE mc.media_id = media_items.id)
+                 WHERE mc.media_id = media_items.id),
+               content_hash, quick_hash
         FROM media_items
         """;
 
@@ -105,6 +111,8 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         var widthParam = command.Parameters.Add("@width", SqliteType.Integer);
         var heightParam = command.Parameters.Add("@height", SqliteType.Integer);
         var durationMsParam = command.Parameters.Add("@duration_ms", SqliteType.Integer);
+        var contentHashParam = command.Parameters.Add("@content_hash", SqliteType.Text);
+        var quickHashParam = command.Parameters.Add("@quick_hash", SqliteType.Text);
 
         foreach (var item in items)
         {
@@ -120,6 +128,12 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             widthParam.Value = (object?)item.Width ?? DBNull.Value;
             heightParam.Value = (object?)item.Height ?? DBNull.Value;
             durationMsParam.Value = (object?)item.DurationMs ?? DBNull.Value;
+            contentHashParam.Value = string.IsNullOrWhiteSpace(item.ContentHash)
+                ? DBNull.Value
+                : item.ContentHash;
+            quickHashParam.Value = string.IsNullOrWhiteSpace(item.QuickHash)
+                ? DBNull.Value
+                : item.QuickHash;
 
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -210,8 +224,8 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             // 参数名由序号生成，不含外部数据；实际值全部通过参数绑定传入。
             var names = SqliteInClause.Build(chunk.Length);
 
-            // 先按路径反查主键清分组关联与分类关联：外键级联依赖连接级的 PRAGMA foreign_keys，
-            // 显式删除不依赖该开关，与级联构成双保险。
+            // 先按路径反查主键清分类关联：外键级联依赖连接级的 PRAGMA foreign_keys，
+            // 显式删除不依赖该开关，与级联构成双保险。收藏与分组按内容指纹独立存在，不随索引删除清理。
             using var categoryLinkCommand = connection.CreateCommand();
             categoryLinkCommand.Transaction = transaction;
             categoryLinkCommand.CommandText =
@@ -220,15 +234,6 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             SqliteInClause.Bind(categoryLinkCommand.Parameters, chunk);
 
             await categoryLinkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            using var linkCommand = connection.CreateCommand();
-            linkCommand.Transaction = transaction;
-            linkCommand.CommandText =
-                $"DELETE FROM favorite_group_items WHERE media_id IN "
-                + $"(SELECT id FROM media_items WHERE path IN ({names}));";
-            SqliteInClause.Bind(linkCommand.Parameters, chunk);
-
-            await linkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
@@ -242,7 +247,7 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+    public async Task<IReadOnlyList<(long Id, string Path, string? ContentHash)>> GetIdPathHashesByPathsAsync(
         IReadOnlyList<string> paths,
         CancellationToken cancellationToken = default)
     {
@@ -256,21 +261,26 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        var pairs = new List<(long Id, string Path)>(paths.Count);
+        var pairs = new List<(long Id, string Path, string? ContentHash)>(paths.Count);
 
         foreach (var chunk in paths.Chunk(MaxItemsPerBatch))
         {
             var names = SqliteInClause.Build(chunk.Length);
 
             using var command = connection.CreateCommand();
-            command.CommandText = $"SELECT id, path FROM media_items WHERE path IN ({names});";
+            command.CommandText = $"SELECT id, path, content_hash FROM media_items WHERE path IN ({names});";
             SqliteInClause.Bind(command.Parameters, chunk);
 
             using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                pairs.Add((reader.GetInt64(0), reader.GetString(1)));
+                pairs.Add((
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.IsDBNull(2) || string.IsNullOrEmpty(reader.GetString(2))
+                        ? null
+                        : reader.GetString(2)));
             }
         }
 
@@ -426,43 +436,6 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
     }
 
     /// <inheritdoc />
-    public async Task SetFavoriteAsync(
-        IReadOnlyList<long> ids,
-        bool isFavorite,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(ids);
-
-        if (ids.Count == 0)
-        {
-            return;
-        }
-
-        using var connection = new SqliteConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        using var transaction = (SqliteTransaction)await connection
-            .BeginTransactionAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var chunk in ids.Chunk(MaxItemsPerBatch))
-        {
-            // 参数名由序号生成，不含外部数据；实际值全部通过参数绑定传入。
-            var names = SqliteInClause.Build(chunk.Length);
-
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = $"UPDATE media_items SET is_favorite = @value WHERE id IN ({names});";
-            command.Parameters.AddWithValue("@value", isFavorite ? 1 : 0);
-            SqliteInClause.Bind(command.Parameters, chunk);
-
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc />
     public async Task DeleteByIdsAsync(
         IReadOnlyList<long> ids,
         CancellationToken cancellationToken = default)
@@ -486,8 +459,8 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             // 参数名由序号生成，不含外部数据；实际值全部通过参数绑定传入。
             var names = SqliteInClause.Build(chunk.Length);
 
-            // 先清分类关联与分组关联再删条目：外键级联依赖连接级的 PRAGMA foreign_keys，
-            // 显式删除不依赖该开关，与级联构成双保险，避免残留行让分类/分组查询冒出幽灵条目。
+            // 先清分类关联再删条目：外键级联依赖连接级的 PRAGMA foreign_keys，
+            // 显式删除不依赖该开关，与级联构成双保险。收藏与分组按内容指纹独立存在，不随索引删除清理。
             using var categoryLinkCommand = connection.CreateCommand();
             categoryLinkCommand.Transaction = transaction;
             categoryLinkCommand.CommandText =
@@ -495,13 +468,6 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
             SqliteInClause.Bind(categoryLinkCommand.Parameters, chunk);
 
             await categoryLinkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            using var linkCommand = connection.CreateCommand();
-            linkCommand.Transaction = transaction;
-            linkCommand.CommandText = $"DELETE FROM favorite_group_items WHERE media_id IN ({names});";
-            SqliteInClause.Bind(linkCommand.Parameters, chunk);
-
-            await linkCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
             using var command = connection.CreateCommand();
             command.Transaction = transaction;
@@ -532,7 +498,13 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         IsFavorite = reader.GetInt32(13) != 0,
         Rating = reader.GetInt32(14),
         RandomRank = reader.IsDBNull(15) ? null : reader.GetInt64(15),
-        CategoryIds = ParseCategoryIds(reader.IsDBNull(16) ? null : reader.GetString(16))
+        CategoryIds = ParseCategoryIds(reader.IsDBNull(16) ? null : reader.GetString(16)),
+        ContentHash = reader.IsDBNull(17) || string.IsNullOrEmpty(reader.GetString(17))
+            ? null
+            : reader.GetString(17),
+        QuickHash = reader.IsDBNull(18) || string.IsNullOrEmpty(reader.GetString(18))
+            ? null
+            : reader.GetString(18)
     };
 
     private static long[] ParseCategoryIds(string? joined)
@@ -632,6 +604,124 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        if (limit <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(limit), "批次条数必须为正数。");
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        using var command = connection.CreateCommand();
+        command.CommandText = $"{SelectColumns} WHERE quick_hash IS NULL "
+            + "OR (content_hash IS NULL AND quick_hash IN ("
+            + "SELECT quick_hash FROM favorites WHERE quick_hash IS NOT NULL AND quick_hash <> '')) "
+            + "ORDER BY id LIMIT @limit;";
+        command.Parameters.AddWithValue("@limit", limit);
+
+        var items = new List<MediaItem>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            items.Add(MapItem(reader));
+        }
+
+        return items;
+    }
+
+    /// <inheritdoc />
+    public async Task UpdateHashBatchAsync(
+        IReadOnlyList<(long Id, string? ContentHash, string? QuickHash)> updates,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(updates);
+
+        if (updates.Count == 0)
+        {
+            return;
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            "UPDATE media_items SET content_hash = @content_hash, quick_hash = @quick_hash WHERE id = @id;";
+
+        var contentHashParam = command.Parameters.Add("@content_hash", SqliteType.Text);
+        var quickHashParam = command.Parameters.Add("@quick_hash", SqliteType.Text);
+        var idParam = command.Parameters.Add("@id", SqliteType.Integer);
+
+        foreach (var (id, contentHash, quickHash) in updates)
+        {
+            idParam.Value = id;
+            contentHashParam.Value = (object?)contentHash ?? DBNull.Value;
+            quickHashParam.Value = (object?)quickHash ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>
+        GetHashStatesByPathsAsync(
+            IReadOnlyList<string> paths,
+            CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        if (paths.Count == 0)
+        {
+            return [];
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        var states = new List<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>();
+
+        foreach (var chunk in paths.Chunk(MaxItemsPerBatch))
+        {
+            var names = SqliteInClause.Build(chunk.Length);
+
+            using var command = connection.CreateCommand();
+            command.CommandText =
+                $"SELECT path, file_size, modified_utc, content_hash, quick_hash "
+                + $"FROM media_items WHERE path IN ({names});";
+            SqliteInClause.Bind(command.Parameters, chunk);
+
+            using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                states.Add((
+                    reader.GetString(0),
+                    reader.GetInt64(1),
+                    ParseUtc(reader.GetString(2)),
+                    reader.IsDBNull(3) || string.IsNullOrEmpty(reader.GetString(3))
+                        ? null
+                        : reader.GetString(3),
+                    reader.IsDBNull(4) || string.IsNullOrEmpty(reader.GetString(4))
+                        ? null
+                        : reader.GetString(4)));
+            }
+        }
+
+        return states;
+    }
+
+    /// <inheritdoc />
     public async Task UpdateMetadataBatchAsync(
         IReadOnlyList<MediaMetadataUpdate> updates,
         CancellationToken cancellationToken = default)
@@ -724,17 +814,18 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
 
         if (query.IsFavorite.HasValue)
         {
-            conditions.Add("is_favorite = @favorite");
-            parameters.AddWithValue("@favorite", query.IsFavorite.Value);
+            var favoriteClause =
+                "EXISTS (SELECT 1 FROM favorites AS fav WHERE fav.content_hash = media_items.content_hash)";
+            conditions.Add(query.IsFavorite.Value ? favoriteClause : $"NOT {favoriteClause}");
         }
 
-        // 分组归属走 EXISTS 子查询而非 JOIN：同一条目可归入多个分组，JOIN 会让一条目
+        // 分组归属按内容指纹走 EXISTS 子查询而非 JOIN：同一条目可归入多个分组，JOIN 会让一条目
         // 在结果中重复出现，分页与计数随之失真。
         if (query.FavoriteGroupId.HasValue)
         {
             conditions.Add("""
                 EXISTS (SELECT 1 FROM favorite_group_items AS fgi
-                         WHERE fgi.media_id = media_items.id AND fgi.group_id = @favGroup)
+                         WHERE fgi.content_hash = media_items.content_hash AND fgi.group_id = @favGroup)
                 """);
             parameters.AddWithValue("@favGroup", query.FavoriteGroupId.Value);
         }
@@ -744,7 +835,10 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         if (query.OnlyUngrouped)
         {
             conditions.Add(
-                "NOT EXISTS (SELECT 1 FROM favorite_group_items AS fgi WHERE fgi.media_id = media_items.id)");
+                "EXISTS (SELECT 1 FROM favorites AS fav WHERE fav.content_hash = media_items.content_hash)");
+            conditions.Add(
+                "NOT EXISTS (SELECT 1 FROM favorite_group_items AS fgi"
+                + " WHERE fgi.content_hash = media_items.content_hash)");
         }
 
         if (searchPattern is not null)

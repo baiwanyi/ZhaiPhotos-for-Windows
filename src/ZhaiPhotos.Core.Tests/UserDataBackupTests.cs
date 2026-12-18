@@ -135,7 +135,7 @@ public sealed class UserDataBackupTests : IDisposable
     }
 
     [Fact]
-    public async Task ImportAsync_未匹配路径_计入Unmatched且其余数据仍写入()
+    public async Task ImportAsync_索引缺失的收藏_写入收藏表并保留为缺失()
     {
         using var source = new TestDatabase(this);
         await SeedAsync(source);
@@ -151,9 +151,17 @@ public sealed class UserDataBackupTests : IDisposable
 
         var result = await target.Backup.ImportAsync(backupPath, new UserDataImportOptions());
 
-        Assert.Equal(1, result.Favorites);
-        Assert.Equal(1, result.Unmatched);
-        Assert.Contains(result.UnmatchedPaths, path => path.EndsWith("b.jpg", StringComparison.OrdinalIgnoreCase));
+        // 收藏按内容指纹导入：索引中缺失的条目也写入收藏表，由收藏视图作为缺失条目展示。
+        Assert.Equal(2, result.Favorites);
+        Assert.Equal(0, result.Unmatched);
+
+        var items = await target.MediaItems.QueryAsync(new MediaQuery());
+        Assert.True(items.Single(item => item.FileName == "a.jpg").IsFavorite);
+
+        var entries = await target.Favorites.QueryAsync(new FavoriteQuery { Take = 10 });
+        var missing = entries.Single(entry => entry.Item.FileName == "b.jpg");
+        Assert.True(missing.IsMissing);
+        Assert.Contains(entries, entry => entry.Item.FileName == "a.jpg" && !entry.IsMissing);
 
         // 分类与规则不依赖媒体条目，必须照常导入。
         Assert.Single(await target.Categories.GetAllAsync());
@@ -161,17 +169,24 @@ public sealed class UserDataBackupTests : IDisposable
     }
 
     [Fact]
-    public async Task ImportAsync_路径前缀重映射_按新位置命中()
+    public async Task ImportAsync_路径前缀重映射_按新位置命中分类归属()
     {
         using var source = new TestDatabase(this);
         await SeedAsync(source);
+
+        var landscape = (await source.Categories.GetAllAsync()).Single();
+        var sourceItem = (await source.MediaItems.QueryAsync(new MediaQuery()))
+            .Single(item => item.FileName == "a.jpg");
+        await source.Rules.ApplyMatchesAsync([
+            new RuleMatchResult(sourceItem.Id, [landscape.Id])
+        ]);
 
         var backupPath = CreateBackupPath();
         await source.Backup.ExportAsync(backupPath, []);
 
         using var target = new TestDatabase(this);
 
-        // 本机把媒体库从 D:\Lib 搬到了 E:\Media，路径前缀重映射后应能全部命中。
+        // 本机把媒体库从 D:\Lib 搬到了 E:\Media，分类归属按路径前缀重映射后应命中新位置。
         await target.MediaItems.UpsertBatchAsync(
         [
             CreateItem("E:\\Media\\a.jpg"),
@@ -180,13 +195,18 @@ public sealed class UserDataBackupTests : IDisposable
 
         var options = new UserDataImportOptions
         {
-            PathMappings = [new PathPrefixMapping("D:\\Lib", "E:\\Media")]
+            PathMappings = [new PathPrefixMapping("D:\\Lib", "E:\\Media")],
+            ImportItemCategories = true
         };
 
         var result = await target.Backup.ImportAsync(backupPath, options);
 
         Assert.Equal(2, result.Favorites);
         Assert.Equal(0, result.Unmatched);
+
+        var targetCategory = (await target.Categories.GetAllAsync()).Single();
+        var targetItems = await target.MediaItems.QueryAsync(new MediaQuery());
+        Assert.Contains(targetCategory.Id, targetItems.Single(item => item.FileName == "a.jpg").CategoryIds);
     }
 
     [Fact]
@@ -207,25 +227,32 @@ public sealed class UserDataBackupTests : IDisposable
             """
             {
               "format": "zhaiphotos.userdata",
-              "formatVersion": 1,
-              "favorites": [
-                { "path": "D:\\Lib\\a.jpg", "rating": 0 },
-                { "path": "D:\\Library\\b.jpg", "rating": 0 }
+              "formatVersion": 2,
+              "categories": [{ "name": "风景", "sortOrder": 1, "isEnabled": true }],
+              "itemCategories": [
+                { "path": "D:\\Lib\\a.jpg", "category": "风景" },
+                { "path": "D:\\Library\\b.jpg", "category": "风景" }
               ]
             }
             """);
 
         var options = new UserDataImportOptions
         {
-            PathMappings = [new PathPrefixMapping("D:\\Lib", "E:\\Media")]
+            PathMappings = [new PathPrefixMapping("D:\\Lib", "E:\\Media")],
+            ImportItemCategories = true
         };
 
         var result = await database.Backup.ImportAsync(backupPath, options);
 
         // D:\Lib 只应命中 D:\Lib\a.jpg。D:\Library\b.jpg 的目录名与旧前缀共享同一字符串开头，
         // 若只做 StartsWith 就会被改写成 E:\Mediary\b.jpg 并误命中库中的同名文件。
-        Assert.Equal(1, result.Favorites);
         Assert.Equal(1, result.Unmatched);
+        Assert.Contains(result.UnmatchedPaths, path => path.EndsWith("Library\\b.jpg", StringComparison.OrdinalIgnoreCase));
+
+        var category = (await database.Categories.GetAllAsync()).Single();
+        var items = await database.MediaItems.QueryAsync(new MediaQuery());
+        Assert.Contains(category.Id, items.Single(item => item.FileName == "a.jpg").CategoryIds);
+        Assert.Empty(items.Single(item => item.FileName == "b.jpg").CategoryIds);
     }
 
     [Fact]
@@ -237,7 +264,7 @@ public sealed class UserDataBackupTests : IDisposable
         var backupPath = CreateBackupPath();
         await File.WriteAllTextAsync(
             backupPath,
-            """{"format":"other.tool","formatVersion":1,"favorites":[{"path":"D:\\Lib\\a.jpg","rating":5}]}""");
+            """{"format":"other.tool","formatVersion":2}""");
 
         await Assert.ThrowsAsync<InvalidDataException>(
             () => database.Backup.ImportAsync(backupPath, new UserDataImportOptions()));
@@ -260,7 +287,7 @@ public sealed class UserDataBackupTests : IDisposable
         var exception = await Assert.ThrowsAsync<InvalidDataException>(
             () => database.Backup.ImportAsync(backupPath, new UserDataImportOptions()));
 
-        Assert.Contains("升级", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("不兼容", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -304,7 +331,7 @@ public sealed class UserDataBackupTests : IDisposable
             """
             {
               "format": "zhaiphotos.userdata",
-              "formatVersion": 1,
+              "formatVersion": 2,
               "categories": [{ "name": "截图", "sortOrder": 1, "isEnabled": true }],
               "rules": [
                 { "name": "坏正则", "pattern": "([a-z", "category": "截图", "target": "fileName" },
@@ -377,7 +404,7 @@ public sealed class UserDataBackupTests : IDisposable
             """
             {
               "format": "zhaiphotos.userdata",
-              "formatVersion": 1,
+              "formatVersion": 2,
               "categories": [{ "name": "微博", "sortOrder": 1, "isEnabled": true }],
               "rules": [
                 {
@@ -475,8 +502,7 @@ public sealed class UserDataBackupTests : IDisposable
         var a = items.First(item => item.FileName == "a.jpg");
         var b = items.First(item => item.FileName == "b.jpg");
 
-        await database.MediaItems.SetFavoriteAsync([a.Id], true);
-        await database.MediaItems.SetFavoriteAsync([b.Id], true);
+        await database.Favorites.SetFavoriteAsync([a.ContentHash!, b.ContentHash!], true);
         await SetRatingAsync(database, a.Id, 4);
 
         var category = await database.Categories.AddAsync("风景", "#FF8800");
@@ -492,7 +518,7 @@ public sealed class UserDataBackupTests : IDisposable
         });
 
         var group = await database.Groups.AddAsync("旅行");
-        await database.Groups.SetMembershipAsync(group.Id, [a.Id], true);
+        await database.Groups.SetMembershipAsync(group.Id, [a.ContentHash!], true);
 
         await database.Folders.AddAsync("D:\\Lib", "Lib");
     }
@@ -528,7 +554,8 @@ public sealed class UserDataBackupTests : IDisposable
         FileSize = 1024,
         CreatedUtc = FixedTime,
         ModifiedUtc = FixedTime,
-        IndexedUtc = FixedTime
+        IndexedUtc = FixedTime,
+        ContentHash = ("hash:" + path).ToLowerInvariant()
     };
 
     /// <summary>临时库与相关仓储/服务的组合，供各用例复用。</summary>
@@ -544,6 +571,7 @@ public sealed class UserDataBackupTests : IDisposable
 
             ConnectionString = initializer.ConnectionString;
             MediaItems = new SqliteMediaItemRepository(ConnectionString);
+            Favorites = new SqliteFavoriteRepository(ConnectionString);
             Categories = new SqliteCategoryRepository(ConnectionString);
             Rules = new SqliteCategoryRuleRepository(ConnectionString);
             Groups = new SqliteFavoriteGroupRepository(ConnectionString);
@@ -556,6 +584,8 @@ public sealed class UserDataBackupTests : IDisposable
         public string ConnectionString { get; }
 
         public SqliteMediaItemRepository MediaItems { get; }
+
+        public SqliteFavoriteRepository Favorites { get; }
 
         public SqliteCategoryRepository Categories { get; }
 

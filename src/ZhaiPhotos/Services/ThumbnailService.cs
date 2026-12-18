@@ -23,7 +23,9 @@
  *          缩放比变化自然落到不同的缓存键，旧档位条目随滑动过期淘汰。
  *          磁盘缓存（ThumbnailDiskCache）：编码字节在内存缓存之外再持久化一份（LRU 2GB），
  *          命中时跳过「读原图 → 解码 → 重采样 → 编码」全链路，二次浏览与重启后
- *          首屏直接从磁盘读成品字节。磁盘层是纯加速层：任何故障静默退化为重新编码；
+ *          首屏直接从磁盘读成品字节。磁盘缓存键优先使用媒体内容指纹（h{hash}），
+ *          使文件移动目录或索引重建后仍命中同一份成品，缺失收藏也可用既有缓存展示。
+ *          磁盘层是纯加速层：任何故障静默退化为重新编码；
  *          清理语义分两种——Invalidate 清内存 + 磁盘（内容真失效），Release 只释放内存位图。
  */
 
@@ -59,13 +61,15 @@ public interface IThumbnailService
     double RasterizationScale { get; set; }
 
     /// <summary>获取指定文件的缩略图；失败时返回 null，取消时抛出 <see cref="OperationCanceledException"/>。</summary>
-    /// <param name="mediaId">媒体数据库主键；未入库条目为 0，此时磁盘缓存键回落到路径。</param>
+    /// <param name="mediaId">媒体数据库主键；未入库条目为 0。</param>
+    /// <param name="contentHash">媒体内容指纹；有值时磁盘缓存按键定址，供跨目录与缺失收藏命中同一缓存。</param>
     /// <param name="path">媒体文件完整路径。</param>
     /// <param name="size">显示区最长边（逻辑像素）。</param>
     /// <param name="highPriority">是否首屏高优先级：为 true 时在解码闸门中优先准入，用于首屏出图。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<BitmapImage?> GetThumbnailAsync(
         long mediaId,
+        string? contentHash,
         string path,
         int size,
         bool highPriority = false,
@@ -73,17 +77,19 @@ public interface IThumbnailService
 
     /// <summary>供绑定与委托使用的缩略图加载入口，等价于 <see cref="GetThumbnailAsync"/>。</summary>
     /// <param name="mediaId">媒体数据库主键；未入库条目为 0。</param>
+    /// <param name="contentHash">媒体内容指纹；可为 null。</param>
     /// <param name="path">媒体文件完整路径。</param>
     /// <param name="size">显示区最长边（逻辑像素）。</param>
     /// <param name="highPriority">是否首屏高优先级。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<BitmapImage?> LoadThumbnailAsyncCore(
         long mediaId,
+        string? contentHash,
         string path,
         int size,
         bool highPriority,
         CancellationToken cancellationToken) =>
-        GetThumbnailAsync(mediaId, path, size, highPriority, cancellationToken);
+        GetThumbnailAsync(mediaId, contentHash, path, size, highPriority, cancellationToken);
 
     /// <summary>读取媒体的显示尺寸（像素）；失败或不支持时返回 null。</summary>
     /// <param name="path">媒体文件完整路径。</param>
@@ -94,8 +100,9 @@ public interface IThumbnailService
 
     /// <summary>移除指定文件的缓存条目。</summary>
     /// <param name="mediaId">媒体数据库主键；未入库条目为 0。</param>
+    /// <param name="contentHash">媒体内容指纹；可为 null。</param>
     /// <param name="path">媒体文件完整路径。</param>
-    void Invalidate(long mediaId, string path);
+    void Invalidate(long mediaId, string? contentHash, string path);
 
     /// <summary>
     /// 仅释放内存位图，保留磁盘条目。用于切换视图 / 列表瘦身等「回收内存」场景：
@@ -195,6 +202,7 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
     /// <inheritdoc />
     public async Task<BitmapImage?> GetThumbnailAsync(
         long mediaId,
+        string? contentHash,
         string path,
         int size,
         bool highPriority = false,
@@ -207,7 +215,7 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
         var requestedBucket = ThumbnailSizes.SnapToBucket(Math.Ceiling(size * _rasterizationScale));
         var bucket = requestedBucket <= UnifiedBucket ? UnifiedBucket : requestedBucket;
         var cacheKey = $"{path}|{bucket}";
-        var diskCacheKey = BuildDiskCacheKey(mediaId, path);
+        var diskCacheKey = BuildDiskCacheKey(contentHash, mediaId, path);
 
         if (_cache.TryGetValue(cacheKey, out BitmapImage? cached) && cached is not null)
         {
@@ -378,7 +386,7 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
     }
 
     /// <inheritdoc />
-    public void Invalidate(long mediaId, string path)
+    public void Invalidate(long mediaId, string? contentHash, string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
@@ -389,16 +397,23 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
 
         // 磁盘条目同步删除：Invalidate 语义是「源内容已失效」，两层数据必须同时清。
         // 磁盘侧失败静默，残留条目由指纹校验或 LRU 驱逐兜底。
-        _diskCache?.Invalidate(BuildDiskCacheKey(mediaId, path));
+        _diskCache?.Invalidate(BuildDiskCacheKey(contentHash, mediaId, path));
     }
 
-    /// <summary>构造磁盘缓存键：入库条目按稳定主键定址，未入库条目（主键 0）回落到完整路径。</summary>
+    /// <summary>构造磁盘缓存键：有内容指纹按指纹定址（跨目录/缺失收藏稳定），其次主键，未入库条目回落完整路径。</summary>
     /// <remarks>
-    /// 主键定址让文件改名 / 移动后仍命中同一份成品；未入库条目多为一次性查看，
-    /// 数量少且无主键，用路径足以区分。两条路径加前缀隔离，避免与主键的字符串表示撞键。
+    /// 指纹定址让文件改名、移动目录与索引重建后仍命中同一份成品；主键定址为无指纹旧条目的兜底。
+    /// 三条路径加前缀隔离，避免互相撞键。
     /// </remarks>
-    private static string BuildDiskCacheKey(long mediaId, string path) =>
-        mediaId > 0 ? $"m{mediaId}" : $"p{path}";
+    private static string BuildDiskCacheKey(string? contentHash, long mediaId, string path)
+    {
+        if (!string.IsNullOrWhiteSpace(contentHash))
+        {
+            return $"h{contentHash.Trim().ToLowerInvariant()}";
+        }
+
+        return mediaId > 0 ? $"m{mediaId}" : $"p{path}";
+    }
 
     /// <inheritdoc />
     public void Release(string path)

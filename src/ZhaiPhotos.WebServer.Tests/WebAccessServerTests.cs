@@ -920,9 +920,9 @@ public sealed class WebAccessServerTests
             IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+        public Task<IReadOnlyList<(long Id, string Path, string? ContentHash)>> GetIdPathHashesByPathsAsync(
             IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<(long Id, string Path)>>([]);
+            Task.FromResult<IReadOnlyList<(long Id, string Path, string? ContentHash)>>([]);
 
         public Task DeleteByIdsAsync(
             IReadOnlyList<long> ids, CancellationToken cancellationToken = default) =>
@@ -982,9 +982,18 @@ public sealed class WebAccessServerTests
                 [.. result.Skip(query.Skip).Take(query.Take)]);
         }
 
-        public Task SetFavoriteAsync(
-            IReadOnlyList<long> ids, bool isFavorite, CancellationToken cancellationToken = default) =>
+        public Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
+            int limit, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([]);
+
+        public Task UpdateHashBatchAsync(
+            IReadOnlyList<(long Id, string? ContentHash, string? QuickHash)> updates, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>
+            GetHashStatesByPathsAsync(
+                IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>([]);
 
         public Task<int> CountAsync(MediaKind? kind, CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
@@ -1029,17 +1038,17 @@ public sealed class WebAccessServerTests
             throw new NotSupportedException();
 
         public Task SetMembershipAsync(
-            long groupId, IReadOnlyList<long> mediaIds, bool isMember, CancellationToken cancellationToken = default) =>
+            long groupId, IReadOnlyList<string> contentHashes, bool isMember, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
         public Task ClearMembershipAsync(
-            IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default) =>
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-            IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyDictionary<long, IReadOnlyList<long>>>(
-                new Dictionary<long, IReadOnlyList<long>>());
+        public Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, IReadOnlyList<long>>>(
+                new Dictionary<string, IReadOnlyList<long>>(StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>发送原始请求字节并返回状态码、正文与头部行。</summary>

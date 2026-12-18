@@ -351,7 +351,8 @@ public sealed partial class ImageViewerViewModel : ObservableObject
 
         try
         {
-            var preview = await _thumbnails.GetThumbnailAsync(item.Id, path, 512, highPriority: false, CancellationToken.None);
+            var preview = await _thumbnails.GetThumbnailAsync(
+                item.Id, item.ContentHash, path, 512, highPriority: false, CancellationToken.None);
 
             if (sequence == _loadSequence)
             {

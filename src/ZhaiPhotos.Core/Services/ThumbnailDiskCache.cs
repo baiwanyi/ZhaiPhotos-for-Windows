@@ -10,6 +10,9 @@
  *          不在启动时递归枚举数万目录、不持有全量条目字典——十万级条目下这两项是主要瓶颈；
  *          容量账本在首次写入时惰性扫描一次建立，此后增量维护，超限时按文件访问时间驱逐；
  *          条目头携带源文件 mtime + 大小指纹，源文件被编辑后旧缩略图自动失效；
+ *          源文件不存在时仍允许命中并保留缓存，供缺失收藏展示缩略图；
+ *          收藏条目的缓存（缓存键 h{content_hash}）永久豁免：容量驱逐与 Invalidate 均不删除，
+ *          仅当收藏取消后才回归普通 LRU 管理；
  *          全部失败（磁盘满、权限、文件被占用）一律静默——磁盘缓存是加速层，
  *          任何故障都不允许影响主解码路径，最多退化为重新编码。
  */
@@ -67,10 +70,25 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// <summary>命中 touch 节流阈值：磁盘 LastWriteTime 仅作为跨会话访问序代理。</summary>
     private static readonly TimeSpan TouchThrottle = TimeSpan.FromSeconds(60);
 
+    /// <summary>收藏缓存键集合的刷新间隔：Invalidate 批量清理时避免逐条查询存储。</summary>
+    private const long PinnedRefreshIntervalMs = 2000;
+
+    /// <summary>无法降到目标容量（多为收藏条目占满）时的驱逐退避时长，避免每次写入都全量枚举目录。</summary>
+    private const long EvictionRetryBackoffMs = 60_000;
+
+    private static readonly IReadOnlySet<string> EmptyPinnedKeys = new HashSet<string>();
+
     private readonly string _directory;
     private readonly object _ledgerGate = new();
     private long _totalBytes;
     private bool _ledgerInitialized;
+    private long _nextEvictionAllowedAt;
+
+    /// <summary>收藏缓存键提供器：返回需永久豁免驱逐与清理的缓存键（h{内容指纹}）。</summary>
+    private readonly Func<IReadOnlySet<string>>? _pinnedKeysProvider;
+    private readonly object _pinGate = new();
+    private IReadOnlySet<string> _pinnedKeys = EmptyPinnedKeys;
+    private long _pinnedFetchedAt;
 
     /// <summary>路径哈希统一使用 UTF-8：跨进程 / 跨机器结果一致。</summary>
     private static readonly System.Text.Encoding TextEncoding = System.Text.Encoding.UTF8;
@@ -78,13 +96,18 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// <summary>初始化磁盘缓存。</summary>
     /// <param name="directory">条目存放目录。</param>
     /// <param name="capacityBytes">LRU 容量（字节）。</param>
-    public ThumbnailDiskCache(string directory, long capacityBytes)
+    /// <param name="pinnedKeysProvider">收藏缓存键提供器；返回的缓存键在驱逐与 Invalidate 时均受保护。</param>
+    public ThumbnailDiskCache(
+        string directory,
+        long capacityBytes,
+        Func<IReadOnlySet<string>>? pinnedKeysProvider = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentOutOfRangeException.ThrowIfLessThan(capacityBytes, HeaderLength);
 
         _directory = directory;
         _capacityBytes = capacityBytes;
+        _pinnedKeysProvider = pinnedKeysProvider;
     }
 
     /// <inheritdoc />
@@ -189,6 +212,12 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
 
+        // 收藏条目的缓存永久豁免：即使调用方遗漏收藏判定，也不允许删除其缓存。
+        if (GetPinnedKeys(forceRefresh: false).Contains(cacheKey))
+        {
+            return;
+        }
+
         foreach (var bucket in ThumbnailSizes.DecodeBuckets)
         {
             var entryPath = GetEntryRelativePath(cacheKey, bucket);
@@ -284,7 +313,9 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     }
 
     /// <summary>校验条目头指纹与源文件当前 mtime + 大小是否一致。</summary>
-    /// <remarks>指纹头存在条目字节开头；源文件只做属性 stat，不再打开文件读内容。</remarks>
+    /// <remarks>指纹头存在条目字节开头；源文件只做属性 stat，不再打开文件读内容。
+    /// 源文件不存在时放宽为命中并保留缓存：缺失的收藏条目仍依赖这份缩略图展示，
+    /// 文件重新出现后仍需通过 mtime + 大小校验，内容变化即失效重解码。</remarks>
     private static bool IsSourceUnchanged(string path, byte[] entryBytes)
     {
         try
@@ -293,7 +324,7 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
 
             if (!source.Exists)
             {
-                return false;
+                return true;
             }
 
             return BitConverter.ToInt64(entryBytes, 0) == source.LastWriteTimeUtc.Ticks
@@ -361,7 +392,15 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// </remarks>
     private void Evict()
     {
+        var now = Environment.TickCount64;
+
+        if (now < _nextEvictionAllowedAt)
+        {
+            return;
+        }
+
         var target = (long)(_capacityBytes * EvictionTargetRatio);
+        var pinnedPaths = BuildPinnedPaths(GetPinnedKeys(forceRefresh: true));
 
         FileInfo[] candidates;
 
@@ -394,6 +433,12 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
                 }
             }
 
+            // 收藏条目的缓存永久豁免：跳过其全部档位条目，容量压力由未收藏条目承担。
+            if (pinnedPaths.Contains(candidate.FullName))
+            {
+                continue;
+            }
+
             try
             {
                 var size = candidate.Length;
@@ -409,6 +454,68 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
                 // 条目正被读取时删除会失败：记账保留，磁盘空间由后续驱逐再回收。
             }
         }
+
+        // 仍超容量（收藏条目已占满或文件被占用）：退避一段时间再试，
+        // 避免每次写入都触发一次全目录枚举。
+        lock (_ledgerGate)
+        {
+            if (_totalBytes > target)
+            {
+                _nextEvictionAllowedAt = Environment.TickCount64 + EvictionRetryBackoffMs;
+            }
+        }
+    }
+
+    /// <summary>取收藏缓存键集合：带短 TTL 缓存，驱逐时强制刷新；查询失败沿用上次成功结果。</summary>
+    /// <param name="forceRefresh">是否强制向提供器重新拉取。</param>
+    private IReadOnlySet<string> GetPinnedKeys(bool forceRefresh)
+    {
+        if (_pinnedKeysProvider is null)
+        {
+            return EmptyPinnedKeys;
+        }
+
+        var now = Environment.TickCount64;
+
+        lock (_pinGate)
+        {
+            if (!forceRefresh && _pinnedFetchedAt != 0 && now - _pinnedFetchedAt < PinnedRefreshIntervalMs)
+            {
+                return _pinnedKeys;
+            }
+
+            try
+            {
+                var keys = _pinnedKeysProvider();
+                _pinnedKeys = keys is null
+                    ? EmptyPinnedKeys
+                    : new HashSet<string>(keys, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception)
+            {
+                // 存储读取失败时保留上次成功的豁免集合，宁可少驱逐也不误删收藏缓存。
+            }
+
+            _pinnedFetchedAt = now;
+            return _pinnedKeys;
+        }
+    }
+
+    /// <summary>把受保护缓存键展开为磁盘上的全部档位文件路径，供驱逐时跳过。</summary>
+    private HashSet<string> BuildPinnedPaths(IReadOnlySet<string> pinnedKeys)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var cacheKey in pinnedKeys)
+        {
+            foreach (var bucket in ThumbnailSizes.DecodeBuckets)
+            {
+                var relative = GetEntryRelativePath(cacheKey, bucket);
+                paths.Add(Path.GetFullPath(Path.Combine(_directory, relative)));
+            }
+        }
+
+        return paths;
     }
 
     /// <summary>删除失效条目（含零字节残骸）；账本按实际文件大小校准。</summary>

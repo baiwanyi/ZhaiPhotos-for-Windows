@@ -11,6 +11,7 @@
 using Microsoft.UI.Xaml.Media.Imaging;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Services;
 using ZhaiPhotos.Services;
 using ZhaiPhotos.ViewModels;
 using Xunit;
@@ -24,8 +25,6 @@ public sealed class GalleryViewModelTests
     private sealed class InMemoryMediaItemRepository : IMediaItemRepository
     {
         public List<MediaItem> Items { get; } = [];
-
-        public List<long> FavoriteCalls { get; } = [];
 
         public MediaQuery? LastQuery { get; private set; }
 
@@ -60,10 +59,10 @@ public sealed class GalleryViewModelTests
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<(long Id, string Path)>> GetIdPathPairsByPathsAsync(
+        public Task<IReadOnlyList<(long Id, string Path, string? ContentHash)>> GetIdPathHashesByPathsAsync(
             IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyList<(long Id, string Path)>>(
-                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path))]);
+            Task.FromResult<IReadOnlyList<(long Id, string Path, string? ContentHash)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Id, i.Path, i.ContentHash))]);
 
         public Task DeleteByIdsAsync(IReadOnlyList<long> ids, CancellationToken cancellationToken = default)
         {
@@ -81,22 +80,23 @@ public sealed class GalleryViewModelTests
             return Task.FromResult<IReadOnlyList<MediaItem>>(matched);
         }
 
-        public Task SetFavoriteAsync(
-            IReadOnlyList<long> ids, bool isFavorite, CancellationToken cancellationToken = default)
-        {
-            FavoriteCalls.AddRange(ids);
+        public Task UpdateMetadataBatchAsync(
+            IReadOnlyList<MediaMetadataUpdate> updates,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-            // MediaItem 的属性是 init-only：以 record with 表达式原位替换，保持列表顺序。
-            for (var i = 0; i < Items.Count; i++)
-            {
-                if (ids.Contains(Items[i].Id))
-                {
-                    Items[i] = Items[i] with { IsFavorite = isFavorite };
-                }
-            }
+        public Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
+            int limit, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaItem>>([]);
 
-            return Task.CompletedTask;
-        }
+        public Task UpdateHashBatchAsync(
+            IReadOnlyList<(long Id, string? ContentHash, string? QuickHash)> updates,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>
+            GetHashStatesByPathsAsync(
+                IReadOnlyList<string> paths, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(string Path, long FileSize, DateTimeOffset ModifiedUtc, string? ContentHash, string? QuickHash)>>(
+                [.. Items.Where(i => paths.Contains(i.Path)).Select(i => (i.Path, i.FileSize, i.ModifiedUtc, i.ContentHash, i.QuickHash))]);
 
         public Task<MediaItem?> GetAtOffsetAsync(
             MediaKind? kind, int offset, CancellationToken cancellationToken = default) =>
@@ -114,16 +114,77 @@ public sealed class GalleryViewModelTests
         public Task<IReadOnlyList<MediaItem>> GetMetadataPendingAsync(
             int limit, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<MediaItem>>([]);
+    }
 
-        public Task UpdateMetadataBatchAsync(
-            IReadOnlyList<MediaMetadataUpdate> updates,
-            CancellationToken cancellationToken = default) => Task.CompletedTask;
+    /// <summary>独立收藏内存仓储：仅记录收藏切换调用。</summary>
+    private sealed class InMemoryFavoriteRepository : IFavoriteRepository
+    {
+        public HashSet<string> FavoriteHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public List<(IReadOnlyList<string> Hashes, bool IsFavorite)> Calls { get; } = [];
+
+        public List<FavoriteEntry> Entries { get; } = [];
+
+        public Task SetFavoriteAsync(
+            IReadOnlyList<string> contentHashes, bool isFavorite, CancellationToken cancellationToken = default)
+        {
+            Calls.Add((contentHashes, isFavorite));
+
+            foreach (var hash in contentHashes)
+            {
+                if (isFavorite)
+                {
+                    FavoriteHashes.Add(hash);
+                }
+                else
+                {
+                    FavoriteHashes.Remove(hash);
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> IsFavoriteAsync(string contentHash, CancellationToken cancellationToken = default) =>
+            Task.FromResult(FavoriteHashes.Contains(contentHash));
+
+        public Task<IReadOnlySet<string>> GetFavoriteHashesAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlySet<string>>(
+                FavoriteHashes.Where(contentHashes.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase));
+
+        public Task<IReadOnlyList<string>> GetAllFavoriteHashesAsync(
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<string>>([.. FavoriteHashes]);
+
+        public Task<IReadOnlyList<(string QuickHash, string ContentHash)>> GetContentHashesByQuickHashesAsync(
+            IReadOnlyList<string> quickHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<(string QuickHash, string ContentHash)>>([]);
+
+        public Task<int> FillMissingQuickHashesAsync(
+            Func<string, string?> quickHasher, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+
+        public Task<IReadOnlyList<FavoriteEntry>> QueryAsync(
+            FavoriteQuery query, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<FavoriteEntry>>(
+                [.. Entries
+                    .Where(entry => query.Kind is null || entry.Item.Kind == query.Kind)
+                    .Skip(query.Skip)
+                    .Take(query.Take)]);
+
+        public Task<int> CountByQueryAsync(FavoriteQuery query, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Entries.Count(entry => query.Kind is null || entry.Item.Kind == query.Kind));
+
+        public Task<int> MigrateLegacyFavoritesAsync(
+            Func<string, string?> contentHasher, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
     }
 
     /// <summary>收藏分组内存仓储：仅记录清空成员关系的调用。</summary>
     private sealed class InMemoryFavoriteGroupRepository : IFavoriteGroupRepository
     {
-        public List<IReadOnlyList<long>> ClearedMemberships { get; } = [];
+        public List<IReadOnlyList<string>> ClearedMemberships { get; } = [];
 
         public Task<IReadOnlyList<FavoriteGroup>> GetAllAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<FavoriteGroup>>([]);
@@ -137,18 +198,20 @@ public sealed class GalleryViewModelTests
         public Task DeleteAsync(long id, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task SetMembershipAsync(
-            long groupId, IReadOnlyList<long> mediaIds, bool isMember,
+            long groupId, IReadOnlyList<string> contentHashes, bool isMember,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task ClearMembershipAsync(IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default)
+        public Task ClearMembershipAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default)
         {
-            ClearedMemberships.Add(mediaIds);
+            ClearedMemberships.Add(contentHashes);
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyDictionary<long, IReadOnlyList<long>>> GetGroupIdsByMediaAsync(
-            IReadOnlyList<long> mediaIds, CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyDictionary<long, IReadOnlyList<long>>>(new Dictionary<long, IReadOnlyList<long>>());
+        public Task<IReadOnlyDictionary<string, IReadOnlyList<long>>> GetGroupIdsByHashesAsync(
+            IReadOnlyList<string> contentHashes, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, IReadOnlyList<long>>>(
+                new Dictionary<string, IReadOnlyList<long>>(StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>回收站服务桩：默认全部成功，记录发送路径。</summary>
@@ -171,13 +234,13 @@ public sealed class GalleryViewModelTests
         public double RasterizationScale { get; set; } = 1.0;
 
         public Task<BitmapImage?> GetThumbnailAsync(
-            long mediaId, string path, int size, bool highPriority = false,
+            long mediaId, string? contentHash, string path, int size, bool highPriority = false,
             CancellationToken cancellationToken = default) =>
             Task.FromResult<BitmapImage?>(null);
 
         public void Release(string path) { }
 
-        public void Invalidate(long mediaId, string path) { }
+        public void Invalidate(long mediaId, string? contentHash, string path) { }
 
         public Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default) => Task.FromResult<(int, int)?>(null);
@@ -227,13 +290,16 @@ public sealed class GalleryViewModelTests
         Path = $"D:\\Lib\\{id}.jpg",
         FileName = $"{id}.jpg",
         Kind = kind,
-        IsFavorite = isFavorite
+        IsFavorite = isFavorite,
+        ContentHash = "hash:" + id
     };
 
     private static GalleryViewModel CreateViewModel(
         InMemoryMediaItemRepository repository,
+        InMemoryFavoriteRepository? favorites = null,
         InMemoryFavoriteGroupRepository? favoriteGroups = null) => new(
         repository,
+        favorites ?? new InMemoryFavoriteRepository(),
         favoriteGroups ?? new InMemoryFavoriteGroupRepository(),
         new StubThumbnailService(),
         new StubRecycleBin(),
@@ -279,8 +345,9 @@ public sealed class GalleryViewModelTests
     {
         var repository = new InMemoryMediaItemRepository();
         repository.Items.Add(CreateMedia(7, MediaKind.Image));
+        var favorites = new InMemoryFavoriteRepository();
         var favoriteGroups = new InMemoryFavoriteGroupRepository();
-        var viewModel = CreateViewModel(repository, favoriteGroups);
+        var viewModel = CreateViewModel(repository, favorites, favoriteGroups);
         await viewModel.ReloadAsync();
         var item = viewModel.Items[0];
 
@@ -288,11 +355,85 @@ public sealed class GalleryViewModelTests
 
         Assert.True(item.Item.IsFavorite);
         Assert.True(item.IsFavorite);
-        Assert.Contains(7, repository.FavoriteCalls);
+        Assert.Contains("hash:7", favorites.FavoriteHashes);
 
         // 取消收藏须解除全部分组归属（分组是收藏之下的再分类）。
         await viewModel.ToggleFavoriteAsync(item);
         Assert.False(item.Item.IsFavorite);
         Assert.Single(favoriteGroups.ClearedMemberships);
+        Assert.DoesNotContain("hash:7", favorites.FavoriteHashes);
+    }
+
+    [Fact]
+    public async Task ToggleFavoriteAsync_无内容指纹条目_现场计算全量指纹后收藏()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"zhaiphotos-fav-{Guid.NewGuid():N}.jpg");
+        await File.WriteAllTextAsync(path, "favorite-content");
+
+        try
+        {
+            var repository = new InMemoryMediaItemRepository();
+            repository.Items.Add(new MediaItem
+            {
+                Id = 9,
+                Path = path,
+                FileName = Path.GetFileName(path),
+                Kind = MediaKind.Image
+            });
+            var favorites = new InMemoryFavoriteRepository();
+            var viewModel = CreateViewModel(repository, favorites);
+            await viewModel.ReloadAsync();
+            var item = viewModel.Items[0];
+            Assert.Null(item.ContentHash);
+
+            await viewModel.ToggleFavoriteAsync(item);
+
+            var expected = MediaContentHasher.TryComputeHash(path);
+            Assert.NotNull(expected);
+            Assert.True(item.IsFavorite);
+            Assert.Equal(expected, item.ContentHash);
+            Assert.Contains(expected!, favorites.FavoriteHashes);
+            Assert.Contains(repository.Items, stored => stored.Id == 9 && stored.ContentHash == expected);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task ApplyFavoritesOnlyAsync_收藏视图_缺失收藏条目标记为本地缺失()
+    {
+        var repository = new InMemoryMediaItemRepository();
+        var favorites = new InMemoryFavoriteRepository();
+        favorites.Entries.Add(new FavoriteEntry
+        {
+            IsMissing = true,
+            Item = new MediaItem
+            {
+                Id = 0,
+                Path = "D:\\Lib\\gone.jpg",
+                FileName = "gone.jpg",
+                Kind = MediaKind.Image,
+                ContentHash = "hash-gone",
+                IsFavorite = true
+            }
+        });
+        favorites.Entries.Add(new FavoriteEntry
+        {
+            IsMissing = false,
+            Item = CreateMedia(7, MediaKind.Image)
+        });
+
+        var viewModel = CreateViewModel(repository, favorites);
+
+        await viewModel.ApplyFavoritesOnlyAsync(true);
+
+        Assert.Equal(2, viewModel.Items.Count);
+        var missing = viewModel.Items.Single(i => i.FileName == "gone.jpg");
+        Assert.True(missing.IsLocalMissing);
+        Assert.True(missing.IsFavorite);
+        Assert.Contains(viewModel.Items, i => !i.IsLocalMissing);
+        Assert.Equal(2, viewModel.PhotoTotal);
     }
 }

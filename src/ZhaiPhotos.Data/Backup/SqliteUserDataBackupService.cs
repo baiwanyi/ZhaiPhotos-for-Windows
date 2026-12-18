@@ -2,10 +2,9 @@
  * 用户数据备份服务的 SQLite 实现。
  * 职责：把索引库中的用户数据（收藏与评分、收藏分组、分类与规则、条目分类归属、扫描源）
  *      导出为单个 JSON 数据包，并按「合并、导入文件为准」的策略导入回索引库。
- * 复用约定：条目以 media_items.path 匹配（COLLATE NOCASE，兼容盘符大小写差异）、
- *          分类与分组按名称合并；条目可归入多个分类，按 media_item_categories 关联表逐对导出；
- *          导出写入沿用「临时文件 + 原子替换」；
- *          动态 IN 子句的参数名由序号生成，全部走参数绑定。
+ * 复用约定：收藏按内容指纹合并（不依赖路径匹配，索引中不存在的收藏也写入并作为缺失收藏保留）；
+ *          分类与分组按名称合并；条目分类归属以 media_items.path 匹配（COLLATE NOCASE）；
+ *          导出写入沿用「临时文件 + 原子替换」；动态 IN 子句的参数名由序号生成，全部走参数绑定。
  * 关键约束：导入整体落在单事务内，任一步失败即回滚，杜绝「导入一半」的脏状态；
  *          导入条目分类归属时，备份中出现的条目以其全部分类替换原有关联，未出现条目保持原状；
  *          规则导入按 match_mode + match_text 重建最终正则，并经 CategoryRuleHelper.ValidateMatch 校验——
@@ -141,7 +140,7 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        // 路径 → 条目主键：一次性解析，供收藏、分组成员与分类归属共用。
+        // 路径 → 条目主键：仅用于分类归属（收藏与分组已改为按内容指纹关联，不再依赖路径匹配）。
         var allPaths = CollectPaths(document, options.ImportItemCategories);
         var mediaIds = await ResolveMediaIdsAsync(
                 connection,
@@ -165,15 +164,16 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         updated += ruleUpdated;
         skippedRules += skipped;
 
+        // 必须先合并收藏再合并分组：分组成员以内容指纹引用收藏表，收藏尚未写入时分组关联会被跳过。
+        var favoriteCount = await MergeFavoritesAsync(
+                connection, transaction, document.Favorites, nowUtc, cancellationToken)
+            .ConfigureAwait(false);
+
         var (groupAdded, groupUpdated) = await MergeGroupsAsync(
-                connection, transaction, document.Groups, mediaIds, nowUtc, cancellationToken)
+                connection, transaction, document.Groups, nowUtc, cancellationToken)
             .ConfigureAwait(false);
         added += groupAdded;
         updated += groupUpdated;
-
-        var favoriteCount = await MergeFavoritesAsync(
-                connection, transaction, document.Favorites, mediaIds, cancellationToken)
-            .ConfigureAwait(false);
 
         if (options.ImportItemCategories)
         {
@@ -238,33 +238,21 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
             throw new InvalidDataException($"备份文件格式标识不匹配（期望 {UserDataBackupFormat.Name}）。");
         }
 
-        if (document.FormatVersion > UserDataBackupFormat.CurrentVersion)
+        // 新版备份仅接受当前版本：旧版以文件路径标识收藏，无法映射到内容指纹模型。
+        if (document.FormatVersion != UserDataBackupFormat.CurrentVersion)
         {
             throw new InvalidDataException(
-                $"备份文件版本（{document.FormatVersion}）高于当前应用支持的版本"
-                + $"（{UserDataBackupFormat.CurrentVersion}），请先升级应用。");
+                $"备份文件版本（{document.FormatVersion}）与当前应用支持的版本"
+                + $"（{UserDataBackupFormat.CurrentVersion}）不兼容。");
         }
 
         return document;
     }
 
-    /// <summary>收集文档中出现的全部文件路径（去重，大小写不敏感）。</summary>
+    /// <summary>收集文档中需要按路径匹配分类归属的文件路径（去重，大小写不敏感）。</summary>
     private static List<string> CollectPaths(UserDataBackupDocument document, bool includeItemCategories)
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var favorite in document.Favorites)
-        {
-            AddPath(paths, favorite.Path);
-        }
-
-        foreach (var group in document.Groups)
-        {
-            foreach (var item in group.Items)
-            {
-                AddPath(paths, item);
-            }
-        }
 
         if (includeItemCategories)
         {
@@ -528,12 +516,11 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         return (added, updated, skipped);
     }
 
-    /// <summary>合并收藏分组及其成员；成员一律同时置为已收藏（与分组查询口径一致）。</summary>
+    /// <summary>合并收藏分组及其成员；成员为内容指纹，按收藏表关联。</summary>
     private static async Task<(int Added, int Updated)> MergeGroupsAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         IReadOnlyList<BackupGroup> groups,
-        ResolvedMediaIds mediaIds,
         string nowUtc,
         CancellationToken cancellationToken)
     {
@@ -590,34 +577,27 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
                 }
             }
 
-            var memberIds = group.Items
-                .Select(path => mediaIds.Map.TryGetValue(path, out var id) ? id : (long?)null)
-                .Where(id => id.HasValue)
-                .Select(id => id!.Value)
-                .Distinct()
+            var memberHashes = group.Items
+                .Where(hash => !string.IsNullOrWhiteSpace(hash))
+                .Select(hash => hash.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            if (memberIds.Count == 0)
+            if (memberHashes.Count == 0)
             {
                 continue;
             }
 
-            foreach (var chunk in memberIds.Chunk(MaxParametersPerStatement))
+            foreach (var chunk in memberHashes.Chunk(MaxParametersPerStatement))
             {
                 var parameters = SqliteInClause.Build(chunk.Length);
-
-                using var favorite = connection.CreateCommand();
-                favorite.Transaction = transaction;
-                favorite.CommandText = $"UPDATE media_items SET is_favorite = 1 WHERE id IN ({parameters});";
-                SqliteInClause.Bind(favorite.Parameters, chunk);
-
-                await favorite.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
                 using var member = connection.CreateCommand();
                 member.Transaction = transaction;
                 member.CommandText =
-                    $"INSERT OR IGNORE INTO favorite_group_items (media_id, group_id, added_utc) "
-                    + $"SELECT id, @group_id, @added_utc FROM media_items WHERE id IN ({parameters});";
+                    $"INSERT OR IGNORE INTO favorite_group_items (content_hash, group_id, added_utc) "
+                    + $"SELECT content_hash, @group_id, @added_utc FROM favorites "
+                    + $"WHERE content_hash IN ({parameters});";
                 member.Parameters.AddWithValue("@group_id", groupId);
                 member.Parameters.AddWithValue("@added_utc", nowUtc);
                 SqliteInClause.Bind(member.Parameters, chunk);
@@ -629,53 +609,77 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         return (added, updated);
     }
 
-    /// <summary>合并收藏与评分：收藏取并集（只置位），评分只升不降。</summary>
+    /// <summary>合并收藏与评分：收藏按内容指纹写入（含缺失快照），评分按指纹只升不降。</summary>
     private static async Task<int> MergeFavoritesAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         IReadOnlyList<BackupFavorite> favorites,
-        ResolvedMediaIds mediaIds,
+        string nowUtc,
         CancellationToken cancellationToken)
     {
-        var matched = favorites
-            .Where(favorite => mediaIds.Map.TryGetValue(favorite.Path, out _))
-            .ToList();
+        var merged = 0;
 
-        if (matched.Count == 0)
+        using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = """
+            INSERT OR IGNORE INTO favorites (
+                content_hash, created_utc, file_name, last_path, kind, file_size,
+                width, height, taken_utc, quick_hash)
+            VALUES (@hash, @now, @file_name, @last_path, @kind, @file_size, @width, @height, @taken_utc, @quick_hash);
+            """;
+        var hashParam = insert.Parameters.Add("@hash", SqliteType.Text);
+        insert.Parameters.AddWithValue("@now", nowUtc);
+        var fileNameParam = insert.Parameters.Add("@file_name", SqliteType.Text);
+        var lastPathParam = insert.Parameters.Add("@last_path", SqliteType.Text);
+        var kindParam = insert.Parameters.Add("@kind", SqliteType.Integer);
+        var fileSizeParam = insert.Parameters.Add("@file_size", SqliteType.Integer);
+        var widthParam = insert.Parameters.Add("@width", SqliteType.Integer);
+        var heightParam = insert.Parameters.Add("@height", SqliteType.Integer);
+        var takenParam = insert.Parameters.Add("@taken_utc", SqliteType.Text);
+        var quickHashParam = insert.Parameters.Add("@quick_hash", SqliteType.Text);
+
+        using var rating = connection.CreateCommand();
+        rating.Transaction = transaction;
+        rating.CommandText =
+            "UPDATE media_items SET rating = MAX(rating, @rating) "
+            + "WHERE content_hash = @hash AND deleted_utc IS NULL;";
+        var ratingHashParam = rating.Parameters.Add("@hash", SqliteType.Text);
+        var ratingParam = rating.Parameters.Add("@rating", SqliteType.Integer);
+
+        foreach (var favorite in favorites)
         {
-            return 0;
+            if (string.IsNullOrWhiteSpace(favorite.ContentHash))
+            {
+                continue;
+            }
+
+            var hash = favorite.ContentHash.Trim().ToLowerInvariant();
+            hashParam.Value = hash;
+            fileNameParam.Value = favorite.FileName ?? string.Empty;
+            lastPathParam.Value = favorite.LastPath ?? string.Empty;
+            kindParam.Value = (int)favorite.Kind;
+            fileSizeParam.Value = favorite.FileSize;
+            widthParam.Value = (object?)favorite.Width ?? DBNull.Value;
+            heightParam.Value = (object?)favorite.Height ?? DBNull.Value;
+            takenParam.Value = favorite.TakenUtc.HasValue
+                ? IsoUtc.Format(favorite.TakenUtc.Value)
+                : DBNull.Value;
+            quickHashParam.Value = string.IsNullOrWhiteSpace(favorite.QuickHash)
+                ? DBNull.Value
+                : favorite.QuickHash;
+
+            await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            merged++;
+
+            if (favorite.Rating > 0)
+            {
+                ratingHashParam.Value = hash;
+                ratingParam.Value = favorite.Rating;
+                await rating.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        var ids = matched
-            .Select(favorite => mediaIds.Map[favorite.Path])
-            .Distinct()
-            .ToList();
-
-        foreach (var chunk in ids.Chunk(MaxParametersPerStatement))
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText =
-                $"UPDATE media_items SET is_favorite = 1 WHERE id IN ({SqliteInClause.Build(chunk.Length)});";
-            SqliteInClause.Bind(command.Parameters, chunk);
-
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        // 评分逐条更新：MAX(rating, @rating) 保证只升不降——备份里的评分可能低于本机
-        // （例如备份较早），覆盖会丢用户此后的标注。
-        foreach (var favorite in matched.Where(favorite => favorite.Rating > 0))
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "UPDATE media_items SET rating = MAX(rating, @rating) WHERE id = @id;";
-            command.Parameters.AddWithValue("@rating", favorite.Rating);
-            command.Parameters.AddWithValue("@id", mediaIds.Map[favorite.Path]);
-
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        return matched.Count;
+        return merged;
     }
 
     /// <summary>写入条目的分类归属（可选步骤；规则「重新匹配」会覆盖它）。</summary>
@@ -780,11 +784,29 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         CancellationToken cancellationToken) =>
         SqliteRowMapper.ReadAllAsync(
             connection,
-            "SELECT path, rating FROM media_items WHERE is_favorite = 1 ORDER BY path;",
+            """
+            SELECT f.content_hash, f.file_name, f.last_path, f.kind, f.file_size,
+                   f.width, f.height, f.taken_utc, COALESCE(m.rating, 0), f.quick_hash
+              FROM favorites AS f
+              LEFT JOIN media_items AS m ON m.id = (
+                  SELECT m2.id FROM media_items AS m2
+                  WHERE m2.content_hash = f.content_hash AND m2.deleted_utc IS NULL
+                  ORDER BY m2.modified_utc DESC, m2.id DESC
+                  LIMIT 1)
+             ORDER BY f.last_path, f.content_hash;
+            """,
             reader => new BackupFavorite
             {
-                Path = reader.GetString(0),
-                Rating = reader.GetInt32(1)
+                ContentHash = reader.GetString(0),
+                FileName = reader.GetString(1),
+                LastPath = reader.GetString(2),
+                Kind = (MediaKind)reader.GetInt32(3),
+                FileSize = reader.GetInt64(4),
+                Width = reader.IsDBNull(5) ? null : reader.GetInt32(5),
+                Height = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                TakenUtc = reader.IsDBNull(7) ? null : IsoUtc.Parse(reader.GetString(7)),
+                Rating = reader.GetInt32(8),
+                QuickHash = reader.IsDBNull(9) ? null : reader.GetString(9)
             },
             cancellationToken);
 
@@ -839,10 +861,9 @@ public sealed class SqliteUserDataBackupService : IUserDataBackupService
         using (var memberCommand = connection.CreateCommand())
         {
             memberCommand.CommandText = """
-                SELECT i.group_id, m.path
-                  FROM favorite_group_items AS i
-                  INNER JOIN media_items AS m ON m.id = i.media_id
-                 ORDER BY i.group_id, m.path;
+                SELECT group_id, content_hash
+                  FROM favorite_group_items
+                 ORDER BY group_id, content_hash;
                 """;
 
             using var memberReader = await memberCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
