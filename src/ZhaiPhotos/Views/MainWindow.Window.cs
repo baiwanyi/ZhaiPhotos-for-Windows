@@ -76,11 +76,17 @@ public sealed partial class MainWindow
         _ = Task.Run(() => _backup.CleanupObsoleteBackups());
     }
 
+    /// <summary>标题栏品牌 logo 显示边长（DIP），与 MainWindow.xaml 中 LogoImage 的尺寸一致。</summary>
+    private const double LogoDisplaySize = 24;
+
+    /// <summary>标题栏品牌 logo 源图边长（像素），资产已按该尺寸预生成，解码边长不超过此值。</summary>
+    private const int LogoSourceSize = 64;
+
     /// <summary>按实际生效主题刷新标题栏品牌 logo：浅色模式用深色图、深色模式用浅色图。</summary>
     /// <remarks>
     /// unpackaged 场景 PRI 不索引 Content 项，故按磁盘路径加载（与 app.ico 同一方式）；
-    /// 源图已按标题栏显示尺寸预生成为 64px（16 DIP × 400% DPI），故无需限定解码尺寸——
-    /// 由 1000px 原图运行时降采样会丢掉 logo 的细笔画。
+    /// 源图已预生成为 64px，此处按「24 DIP × 当前显示缩放比」限定解码边长（不超过源尺寸），
+    /// 既避免按源尺寸整幅解码，也不在高 DPI 下上采样。
     /// </remarks>
     private void UpdateLogoImage()
     {
@@ -91,7 +97,12 @@ public sealed partial class MainWindow
             return;
         }
 
-        LogoImage.Source = new BitmapImage(new Uri(logoPath));
+        var scale = _lastRasterizationScale > 0 ? _lastRasterizationScale : 1.0;
+        var decodeWidth = (int)Math.Ceiling(LogoDisplaySize * scale);
+        LogoImage.Source = new BitmapImage(new Uri(logoPath))
+        {
+            DecodePixelWidth = Math.Min(decodeWidth, LogoSourceSize)
+        };
     }
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => SyncThumbnailScale();
