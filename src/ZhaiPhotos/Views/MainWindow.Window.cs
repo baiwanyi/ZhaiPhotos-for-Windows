@@ -37,7 +37,7 @@ public sealed partial class MainWindow
 
     private void OnRootGridLoaded(object sender, RoutedEventArgs e)
     {
-        StartupTrace.Mark("RootGrid.loaded.begin");
+        StartupTrace.Mark("RootGrid.loaded.begin", $"visible={AppWindow.IsVisible}");
         _isRootGridLoaded = true;
 
         // 根布局加载后把焦点移到导航栏，避免搜索框一启动就获得焦点并显示输入光标。
@@ -281,8 +281,13 @@ public sealed partial class MainWindow
         // SetThumbnailSizeAsync 的同步段先更新尺寸值，随后的 ApplyThumbnailSize
         // 触发的属性通知才能读到新值，顺序不可颠倒。
         _ = _gallery.SetThumbnailSizeAsync(settings.ThumbnailSize);
-        _galleryPage.ApplyViewMode(settings.ViewMode);
-        _galleryPage.ApplyThumbnailSize();
+
+        // 图库页按需创建：尚未创建时跳过，首次创建时补应用当前视图设置。
+        if (_galleryPage is not null)
+        {
+            _galleryPage.ApplyViewMode(settings.ViewMode);
+            _galleryPage.ApplyThumbnailSize();
+        }
 
         // 幻灯片间隔、播放顺序与切换方式：查看器不反向依赖设置服务，由外壳在设置变更时推送，
         // 放映途中改设置也能即时生效（ApplySettings 内部会保留播放状态续跑定时器）。

@@ -63,6 +63,15 @@ public partial class App : Application
     /// <summary>后台执行的旧收藏迁移任务；收藏首屏查询前须等待其完成。</summary>
     public static Task LegacyFavoritesMigrationTask { get; private set; } = Task.CompletedTask;
 
+    /// <summary>设置是否已由 App 在创建窗口前预加载（文件激活等非普通启动路径）。</summary>
+    public static bool IsSettingsPreloaded { get; private set; }
+
+    /// <summary>数据库初始化器；普通启动在窗口首帧后初始化，文件激活等路径在打开媒体前完成。</summary>
+    private static SqliteDatabaseInitializer? _databaseInitializer;
+
+    /// <summary>数据库初始化任务；多次调用复用同一任务。</summary>
+    private static Task? _databaseInitializationTask;
+
     /// <summary>初始化应用程序对象、构建依赖注入容器并完成数据目录与数据库初始化。</summary>
     public App()
     {
@@ -87,20 +96,27 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        var initializer = new SqliteDatabaseInitializer(AppPaths.DatabasePath);
-        initializer.Initialize();
-        StartupTrace.Mark("App.ctor.db-init");
-
-        Services = ConfigureServices(initializer.ConnectionString);
+        _databaseInitializer = new SqliteDatabaseInitializer(AppPaths.DatabasePath);
+        Services = ConfigureServices(_databaseInitializer.ConnectionString);
         StartupTrace.Mark("App.ctor.services");
-
-        // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，改由后台线程推进，
-        // 不阻塞窗口创建；收藏首屏加载前会等待本任务完成，避免读到迁移前的空收藏。
-        LegacyFavoritesMigrationTask = Task.Run(() =>
-            Services.GetRequiredService<IFavoriteRepository>()
-                .MigrateLegacyFavoritesAsync(MediaContentHasher.TryComputeHash));
         StartupTrace.Mark("App.ctor.end");
     }
+
+    /// <summary>确保数据库完成初始化并启动旧收藏迁移；重复调用复用同一任务。</summary>
+    /// <remarks>初始化含打开连接、PRAGMA 与迁移，放到线程池执行；普通启动由主窗口在首帧后调用，
+    ///          文件激活等路径在打开媒体前等待完成，避免访问未迁移的数据库。</remarks>
+    public static Task EnsureDatabaseInitializedAsync() =>
+        _databaseInitializationTask ??= Task.Run(() =>
+        {
+            _databaseInitializer!.Initialize();
+            StartupTrace.Mark("App.db-init");
+
+            // 旧收藏模型迁移：仅在升级后首次启动（旧分组表存在）时实际执行，改由后台线程推进，
+            // 不阻塞窗口创建；收藏首屏加载前会等待本任务完成，避免读到迁移前的空收藏。
+            LegacyFavoritesMigrationTask = Task.Run(() =>
+                Services.GetRequiredService<IFavoriteRepository>()
+                    .MigrateLegacyFavoritesAsync(MediaContentHasher.TryComputeHash));
+        });
 
     // —— 按钮悬停 / 按下底色（全应用统一管理入口） ——
     // 浅色主题的系统默认悬停底色（约 6% 黑）肉眼不可见，且实测经主题字典覆盖
@@ -174,19 +190,24 @@ public partial class App : Application
         _mainInstance.Activated += OnInstanceActivated;
         StartupTrace.Mark("OnLaunched.begin");
 
-        // 先按用户设置的主题刷新按钮悬停底色：必须在任何按钮渲染前写入，保证首屏悬停即可见。
-        // 设置在创建主窗口前先从磁盘加载，首帧即用真实主题与缩略图尺寸，避免默认主题先渲染再二次换肤。
-        await Services.GetRequiredService<ISettingsService>().LoadAsync();
-        StartupTrace.Mark("App.settings-preloaded");
-        var theme = Services.GetRequiredService<ISettingsService>().Current.Theme;
-        ApplyButtonHoverBrushes(theme == AppTheme.Dark);
-
         var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
 
         // 先记录本次是否带文件激活：主窗口一构造完就登记给启动遮罩（见 ShowMainWindowAsync），
         // 避免外壳装配先就绪导致遮罩提前淡出、用户看到尚未就绪的窗口。
         _hasPendingFileActivation = activation.Kind == ExtendedActivationKind.File
             && activation.Data is IFileActivatedEventArgs { Files.Count: > 0 };
+
+        // 普通启动（Launch）不在窗口出现前读设置或初始化数据库：二者推迟到白色启动遮罩
+        // 首帧呈现后再执行，缩短从启动到显示 Logo 的等待；文件激活等路径在打开媒体前必须就绪，仍前置。
+        if (activation.Kind != ExtendedActivationKind.Launch)
+        {
+            await Services.GetRequiredService<ISettingsService>().LoadAsync();
+            StartupTrace.Mark("App.settings-preloaded");
+            IsSettingsPreloaded = true;
+            var theme = Services.GetRequiredService<ISettingsService>().Current.Theme;
+            ApplyButtonHoverBrushes(theme == AppTheme.Dark);
+            await EnsureDatabaseInitializedAsync();
+        }
 
         // 双击关联的图片文件走轻量预览：不建主窗口，只开查看器窗口。
         if (TryOpenLightweightViewer(activation))
@@ -246,6 +267,8 @@ public partial class App : Application
     /// </remarks>
     public static async Task ResumeBackgroundServicesAsync()
     {
+        await EnsureDatabaseInitializedAsync();
+
         // 音乐库曲目：从索引库直接恢复到内存，避免每次启动都递归扫描音乐目录
         // （机械盘上扫描上千文件耗时可达秒级）。失败不影响首屏，短片页退化为无背景音乐。
         try
@@ -562,6 +585,7 @@ public partial class App : Application
         services.AddSingleton<IMusicLibraryService, MusicLibraryService>();
 
         services.AddSingleton<GalleryPage>();
+        services.AddSingleton<Func<GalleryPage>>(sp => () => sp.GetRequiredService<GalleryPage>());
         services.AddSingleton<SettingsPage>();
         services.AddSingleton<Func<SettingsPage>>(sp => () => sp.GetRequiredService<SettingsPage>());
         services.AddSingleton<Func<ShortPage>>(sp => () => sp.GetRequiredService<ShortPage>());

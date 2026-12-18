@@ -36,9 +36,10 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     private readonly FavoriteGroupViewModel _favoriteGroups;
     private readonly IThumbnailService _thumbnails;
     private readonly IThumbnailDiskCache _diskCache;
-    private readonly GalleryPage _galleryPage;
+    private readonly Func<GalleryPage> _galleryPageFactory;
     private readonly Func<SettingsPage> _settingsPageFactory;
     private readonly Func<ShortPage> _shortPageFactory;
+    private GalleryPage? _galleryPage;
     private SettingsPage? _settingsPage;
     private ShortPage? _shortPage;
 
@@ -57,7 +58,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     /// <param name="backup">数据备份视图模型，负责启动时的备份同步检查。</param>
     /// <param name="thumbnails">缩略图服务，用于同步显示缩放比。</param>
     /// <param name="diskCache">缩略图磁盘缓存，首屏后校准账本并刷新收藏键豁免快照。</param>
-    /// <param name="galleryPage">图库页实例。</param>
+    /// <param name="galleryPageFactory">图库页延迟创建工厂：首帧渲染后再解析其 XAML。</param>
     /// <param name="settingsPageFactory">设置页延迟创建工厂：首次导航到设置页时才解析 XAML。</param>
     /// <param name="shortPageFactory">短片页延迟创建工厂：首次导航到片段页时才解析 XAML。</param>
     public MainWindow(
@@ -70,7 +71,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         BackupViewModel backup,
         IThumbnailService thumbnails,
         IThumbnailDiskCache diskCache,
-        GalleryPage galleryPage,
+        Func<GalleryPage> galleryPageFactory,
         Func<SettingsPage> settingsPageFactory,
         Func<ShortPage> shortPageFactory)
     {
@@ -84,7 +85,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         ArgumentNullException.ThrowIfNull(backup);
         ArgumentNullException.ThrowIfNull(thumbnails);
         ArgumentNullException.ThrowIfNull(diskCache);
-        ArgumentNullException.ThrowIfNull(galleryPage);
+        ArgumentNullException.ThrowIfNull(galleryPageFactory);
         ArgumentNullException.ThrowIfNull(settingsPageFactory);
         ArgumentNullException.ThrowIfNull(shortPageFactory);
 
@@ -97,7 +98,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _backup = backup;
         _thumbnails = thumbnails;
         _diskCache = diskCache;
-        _galleryPage = galleryPage;
+        _galleryPageFactory = galleryPageFactory;
         _settingsPageFactory = settingsPageFactory;
         _shortPageFactory = shortPageFactory;
 
@@ -105,7 +106,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _viewer.SlideShowHandoffRequested += OnViewerSlideShowHandoffRequested;
 
         InitializeComponent();
-        StartupTrace.Mark("MainWindow.ctor.xaml");
+        StartupTrace.Mark("MainWindow.ctor.xaml", $"visible={AppWindow.IsVisible}");
 
         // 标题栏延伸进客户区：顶部拖拽区由系统管理，交互控件经 Passthrough 放行指针事件。
         // 系统标题栏按钮默认高度为 32 DIP，须切换为 Tall（48 DIP）才能与 48 高的标题栏行对齐。
@@ -134,9 +135,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         RootGrid.DataContext = this;
 
         // 图库页需要回调主窗口以打开查看器；设置页需要主窗口的 WindowId 归属文件夹选择器，
-        // 其归属在延迟解析工厂首次创建时补齐。
-        _galleryPage.Owner = this;
-
+        // 两者的归属都在延迟解析工厂首次创建时补齐。
         _shell.SettingsChanged += OnSettingsChanged;
 
         // 设置页的偏好（主题、幻灯片、查看器行为等）走 SettingsViewModel 落盘，
@@ -161,9 +160,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _categories.Categories.CollectionChanged += OnCategoriesChanged;
         _favoriteGroups.Groups.CollectionChanged += OnFavoriteGroupsChanged;
 
-        // 分类集合仅由分类管理页的 Loaded 填充，主窗口须在启动时主动加载一次，
-        // 左栏「分类」子项才能与「图库」子项一样随应用启动展开显示。
-        _ = _categories.LoadAsync();
+        // 分类集合加载随首帧后的启动初始化进行（见 InitializeAsync），
+        // 避免启动构造期同步查询与页面首次布局争抢窗口首帧。
 
         // 收藏分组加载随设置页数据延后到首屏呈现后（见 LoadSettingsAfterFirstScreenAsync），
         // 避免与首屏收藏查询争抢数据库连接；加载完成后 CollectionChanged 自动补齐左栏子项。
@@ -171,8 +169,8 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         // 不在构造期通过 SelectedItem 触发导航事件（避免与首屏加载重复）。
         PrepareInitialFavoritesNavigation();
 
-        ApplySettings(_shell.Settings);
-
+        // 主题与视图设置（ApplySettings）推迟到窗口首帧渲染后执行，避免主题字典重算拖慢遮罩出现；
+        // 启动遮罩白色不随主题变化，遮罩覆盖期间完成切换不会露出默认主题。
         // 启动遮罩：兜底计时器与图标在窗口装配期就绪，遮罩层本身已在 XAML 中默认可见，
         // 故窗口首帧就带遮罩，用户不会看到无内容的空窗期（收场时机见 MainWindow.Startup.cs）。
         _startupOverlayTimer = DispatcherQueue.CreateTimer();
@@ -180,7 +178,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         // 启动初始化推迟到窗口首个渲染帧之后（见 OnRootGridLoaded 与 MainWindow.Startup.cs）：
         // 先让遮罩完成首帧呈现，再在遮罩下加载首屏，避免加载工作抢在窗口出现前占满 UI 线程。
-        StartupTrace.Mark("MainWindow.ctor.end");
+        StartupTrace.Mark("MainWindow.ctor.end", $"visible={AppWindow.IsVisible}");
     }
 
     /// <inheritdoc />
@@ -234,8 +232,25 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     {
         try
         {
-            // 设置已在 App.OnLaunched 预先加载，本窗口构造时已应用（主题/缩略图尺寸/视图模式），
-            // 此处不再重复读盘与二次应用，直接进入首屏图库加载。
+            // 普通启动的数据库初始化与设置读取都推迟到首帧遮罩呈现后：首帧只负责显示 Logo，
+            // 数据库迁移、读设置、切换主题与加载首屏都在遮罩覆盖下完成。
+            await App.EnsureDatabaseInitializedAsync();
+            StartupTrace.Mark("MainWindow.db-ready");
+
+            if (App.IsSettingsPreloaded)
+            {
+                ApplySettings(_shell.Settings);
+            }
+            else
+            {
+                // 加载设置并经 ShellViewModel.SettingsChanged 事件触发 ApplySettings（主题/缩略图/视图模式）。
+                await _shell.InitializeAsync();
+            }
+
+            // 分类集合需要在启动时加载一次，左栏「分类」子项才能与「图库」子项一样展开显示；
+            // 已随首帧渲染后再启动，避免构造期同步查询拖慢窗口首帧。
+            _ = _categories.LoadAsync();
+
             // 文件激活的图库首屏由媒体打开完成后的 ResumeDeferredStartupAsync 补做：若媒体打开早于
             // 首帧收场并已清掉 _isStartupServicesDeferred，仍按待处理文件激活标志跳过，避免重复加载。
             if (!_isStartupServicesDeferred && !_hasPendingFileActivation)
@@ -283,6 +298,22 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         {
             AppLog.Error("Shell", "退出时关闭局域网共享失败。", ex);
         }
+    }
+
+    /// <summary>按需解析图库页单例：窗口首帧渲染后再构造其 XAML，避免页面首次布局拖慢遮罩出现。</summary>
+    /// <returns>图库页实例。</returns>
+    private GalleryPage GetGalleryPage()
+    {
+        if (_galleryPage is null)
+        {
+            _galleryPage = _galleryPageFactory();
+            _galleryPage.Owner = this;
+            _galleryPage.ApplyViewMode(_shell.Settings.ViewMode);
+            _galleryPage.ApplyThumbnailSize();
+            StartupTrace.Mark("GalleryPage.resolved");
+        }
+
+        return _galleryPage;
     }
 
     /// <summary>按需解析设置页单例：启动时不构造其 XAML 与内嵌分类页，首次进入设置页才解析。</summary>

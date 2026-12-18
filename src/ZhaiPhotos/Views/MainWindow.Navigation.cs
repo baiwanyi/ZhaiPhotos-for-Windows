@@ -33,21 +33,15 @@ public sealed partial class MainWindow
     /// <summary>导航事件是否已可处理：首屏统一加载开始前为 false，避免构造期选中项触发重复加载。</summary>
     private bool _isNavigationReady;
 
-    /// <summary>准备启动默认的收藏夹导航外观与选中态，不触发图库查询。</summary>
-    /// <remarks>选中 NavigationViewItem 可能触发 SelectionChanged；初始化就绪前的该事件一律忽略，
-    ///          首屏实际筛选与加载由 <see cref="LoadInitialGalleryAsync"/> 单一入口负责。</remarks>
+    /// <summary>准备启动默认的收藏夹目标状态；页面装载、左栏选中与展开留到窗口首帧后再执行。</summary>
+    /// <remarks>选中与展开 NavigationViewItem、装载图库页都会触发模板与页面首次布局；
+    ///          放进构造期会把窗口首帧拖后成黑屏，故统一由 <see cref="LoadInitialGalleryAsync"/> 在首帧后执行。</remarks>
     private void PrepareInitialFavoritesNavigation()
     {
         _isNavigationReady = false;
         _currentTarget = NavigationTarget.Favorites;
         NotifyTargetChanged();
-        ApplyCurrentPage(NavigationTarget.Favorites);
         OnPropertyChanged(nameof(SearchPlaceholder));
-
-        // 按 Tag 定位，避免依赖菜单项排列顺序。
-        NavigationViewControl.SelectedItem =
-            FindNavItem(NavigationViewControl.MenuItems, "Favorites") ?? NavigationViewControl.MenuItems[0];
-        ExpandFavoriteGroups();
     }
 
     /// <summary>启动首屏统一入口：确定收藏夹筛选并等待首屏第一页加载完成。</summary>
@@ -57,6 +51,13 @@ public sealed partial class MainWindow
     {
         try
         {
+            // 首帧呈现后才装载图库页与左栏选中/展开态：这些都会触发页面与导航模板的首次布局，
+            // 推迟到遮罩已显示的 200ms 之后，避免窗口出现时先黑屏等首帧。
+            // 按 Tag 定位，避免依赖菜单项排列顺序；初始化就绪前选中事件一律忽略。
+            NavigationViewControl.SelectedItem =
+                FindNavItem(NavigationViewControl.MenuItems, "Favorites") ?? NavigationViewControl.MenuItems[0];
+            ExpandFavoriteGroups();
+
             _isNavigationReady = true;
             _currentTarget = NavigationTarget.Favorites;
             NotifyTargetChanged();
@@ -352,7 +353,7 @@ public sealed partial class MainWindow
         _activeMediaFolderPath = path;
         _currentTarget = NavigationTarget.AllPhotos;
         NotifyTargetChanged();
-        ShowPage(_galleryPage);
+        ShowPage(GetGalleryPage());
         OnPropertyChanged(nameof(SearchPlaceholder));
 
         await _gallery.ApplyMediaFolderFilterAsync(path, displayName);
@@ -412,7 +413,7 @@ public sealed partial class MainWindow
         _activeMediaFolderPath = null;
         _currentTarget = NavigationTarget.AllPhotos;
         NotifyTargetChanged();
-        ShowPage(_galleryPage);
+        ShowPage(GetGalleryPage());
         OnPropertyChanged(nameof(SearchPlaceholder));
         _ = _gallery.ApplyCategoryFilterAsync(categoryId, category.Name);
     }
@@ -442,7 +443,7 @@ public sealed partial class MainWindow
         _activeMediaFolderPath = null;
         _currentTarget = NavigationTarget.Favorites;
         NotifyTargetChanged();
-        ShowPage(_galleryPage);
+        ShowPage(GetGalleryPage());
         OnPropertyChanged(nameof(SearchPlaceholder));
 
         _ = groupId == UngroupedGroupId
@@ -486,7 +487,7 @@ public sealed partial class MainWindow
 
             case NavigationTarget.Favorites:
             case NavigationTarget.AllPhotos:
-                ShowPage(_galleryPage);
+                ShowPage(GetGalleryPage());
                 break;
         }
     }
