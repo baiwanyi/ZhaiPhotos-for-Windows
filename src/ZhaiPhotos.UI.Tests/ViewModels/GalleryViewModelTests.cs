@@ -293,6 +293,8 @@ public sealed class GalleryViewModelTests
 
         public void Invalidate(long mediaId, string? contentHash, string path) { }
 
+        public void NotifyFavoritesChanged() { }
+
         public async Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default)
         {

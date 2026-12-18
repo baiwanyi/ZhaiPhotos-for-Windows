@@ -446,6 +446,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         }
 
         await _favorites.SetFavoriteAsync([hash], target);
+        _thumbnails.NotifyFavoritesChanged();
 
         await _dispatcherQueue.EnqueueAsync(() =>
         {
@@ -504,9 +505,10 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
         await _favoriteGroups.SetMembershipAsync(groupId, hashes, isMember);
 
-        // 移出分组不动收藏状态，条目显示无需回写。
+        // 移出分组不动收藏状态，条目显示无需回写；加入分组隐含置收藏，需刷新豁免快照。
         if (isMember)
         {
+            _thumbnails.NotifyFavoritesChanged();
             await MarkSelectionFavoritedAsync(items);
         }
     }
@@ -529,6 +531,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
         await _favoriteGroups.ClearMembershipAsync(hashes);
         await _favorites.SetFavoriteAsync(hashes, true);
+        _thumbnails.NotifyFavoritesChanged();
         await MarkSelectionFavoritedAsync(items);
     }
 

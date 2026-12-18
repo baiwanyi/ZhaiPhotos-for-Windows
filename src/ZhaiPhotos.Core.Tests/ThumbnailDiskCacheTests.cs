@@ -158,6 +158,7 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
         var cache = CreateCache(capacityBytes: 46);
 
         await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+        await cache.CalibrateLedgerAsync();
 
         var firstEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
         File.SetLastWriteTimeUtc(firstEntry, DateTime.UtcNow.AddMinutes(-10));
@@ -177,9 +178,12 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     {
         // 单条 16 + 20 = 36 字节；容量 46：写入第二条触发驱逐到 41 以下。
         var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
-        var cache = new ThumbnailDiskCache(_directory, 46, () => pinnedKeys);
+        var cache = new ThumbnailDiskCache(
+            _directory, 46, _ => Task.FromResult<IReadOnlySet<string>>(pinnedKeys));
 
+        await cache.RefreshPinnedKeysAsync();
         await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+        await cache.CalibrateLedgerAsync();
 
         var pinnedEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
         File.SetLastWriteTimeUtc(pinnedEntry, DateTime.UtcNow.AddHours(-2));
@@ -199,8 +203,10 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
     public async Task Invalidate_受保护条目_保留缓存条目()
     {
         var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
-        var cache = new ThumbnailDiskCache(_directory, 1024, () => pinnedKeys);
+        var cache = new ThumbnailDiskCache(
+            _directory, 1024, _ => Task.FromResult<IReadOnlySet<string>>(pinnedKeys));
 
+        await cache.RefreshPinnedKeysAsync();
         await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
 
         cache.Invalidate(CacheKey);
@@ -255,5 +261,100 @@ public sealed class ThumbnailDiskCacheTests : IDisposable
 
         Assert.Empty(EnumerateEntries());
         Assert.Null(await cache.TryGetAsync(CacheKey, missingPath, 256));
+    }
+
+    [Fact]
+    public async Task 首次写入未校准_超容量不驱逐_校准后超限才驱逐最旧条目()
+    {
+        var existing = CreateCache(capacityBytes: 1024);
+        await existing.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+
+        var oldEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
+        File.SetLastWriteTimeUtc(oldEntry, DateTime.UtcNow.AddMinutes(-10));
+
+        // 新实例模拟重启：账本未校准，写入超容量也只记增量、不驱逐既有条目。
+        var cache = CreateCache(capacityBytes: 46);
+        const string newKey = "m43";
+        var newPath = Path.Combine(_directory, "new.jpg");
+        File.WriteAllBytes(newPath, new byte[64]);
+
+        await cache.StoreAsync(newKey, newPath, 256, _payload);
+
+        Assert.True(File.Exists(oldEntry));
+
+        await cache.CalibrateLedgerAsync();
+
+        // 校准扫描到两条共 72 字节 > 46，触发一次驱逐删掉最旧条目，新条目保留。
+        Assert.False(File.Exists(oldEntry));
+        Assert.NotNull(await cache.TryGetAsync(newKey, newPath, 256));
+        GC.KeepAlive(existing);
+    }
+
+    [Fact]
+    public async Task 收藏键快照未就绪_校准后超限不驱逐_刷新快照后才执行驱逐()
+    {
+        var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
+        var gate = new TaskCompletionSource<IReadOnlySet<string>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var cache = new ThumbnailDiskCache(_directory, 46, _ => gate.Task);
+
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+        var pinnedEntry = Path.Combine(_directory, GetEntryRelativePathForTest(CacheKey, 256));
+        File.SetLastWriteTimeUtc(pinnedEntry, DateTime.UtcNow.AddHours(-2));
+
+        const string otherKey = "m43";
+        var otherPath = Path.Combine(_directory, "other.jpg");
+        File.WriteAllBytes(otherPath, new byte[64]);
+        await cache.StoreAsync(otherKey, otherPath, 256, _payload);
+
+        // 账本已校准且超限，但收藏豁免快照尚未加载：保守跳过驱逐，两条都保留。
+        await cache.CalibrateLedgerAsync();
+        Assert.True(File.Exists(pinnedEntry));
+        Assert.NotNull(await cache.TryGetAsync(otherKey, otherPath, 256));
+
+        gate.SetResult(pinnedKeys);
+        await cache.RefreshPinnedKeysAsync();
+
+        // 快照就绪后补做驱逐：受保护条目豁免，未受保护条目删除。
+        Assert.NotNull(await cache.TryGetAsync(CacheKey, _sourcePath, 256));
+        Assert.Null(await cache.TryGetAsync(otherKey, otherPath, 256));
+    }
+
+    [Fact]
+    public async Task 收藏键快照未就绪_Invalidate保守保留条目()
+    {
+        var pinnedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey };
+        var cache = new ThumbnailDiskCache(
+            _directory, 1024, _ => Task.FromResult<IReadOnlySet<string>>(pinnedKeys));
+
+        await cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+
+        cache.Invalidate(CacheKey);
+
+        Assert.NotEmpty(EnumerateEntries());
+    }
+
+    [Fact]
+    public async Task 收藏键刷新挂起_缓存写入不被阻塞_刷新完成后失效判定恢复()
+    {
+        var gate = new TaskCompletionSource<IReadOnlySet<string>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var cache = new ThumbnailDiskCache(_directory, 1024, _ => gate.Task);
+
+        var refresh = cache.RefreshPinnedKeysAsync();
+        Assert.False(refresh.IsCompleted);
+
+        var storeTask = cache.StoreAsync(CacheKey, _sourcePath, 256, _payload);
+        var completed = await Task.WhenAny(storeTask, Task.Delay(TimeSpan.FromSeconds(2)));
+
+        Assert.Same(storeTask, completed);
+        await storeTask;
+        Assert.NotEmpty(EnumerateEntries());
+
+        gate.SetResult(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CacheKey });
+        await refresh;
+
+        cache.Invalidate(CacheKey);
+        Assert.NotEmpty(EnumerateEntries());
     }
 }

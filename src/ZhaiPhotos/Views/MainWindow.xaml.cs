@@ -18,6 +18,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Services;
 using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.Services;
 using ZhaiPhotos.ViewModels;
@@ -34,6 +35,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     private readonly CategoryViewModel _categories;
     private readonly FavoriteGroupViewModel _favoriteGroups;
     private readonly IThumbnailService _thumbnails;
+    private readonly IThumbnailDiskCache _diskCache;
     private readonly GalleryPage _galleryPage;
     private readonly Func<SettingsPage> _settingsPageFactory;
     private readonly Func<ShortPage> _shortPageFactory;
@@ -54,6 +56,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     /// <param name="favoriteGroups">收藏分组视图模型，驱动左栏收藏夹子项。</param>
     /// <param name="backup">数据备份视图模型，负责启动时的备份同步检查。</param>
     /// <param name="thumbnails">缩略图服务，用于同步显示缩放比。</param>
+    /// <param name="diskCache">缩略图磁盘缓存，首屏后校准账本并刷新收藏键豁免快照。</param>
     /// <param name="galleryPage">图库页实例。</param>
     /// <param name="settingsPageFactory">设置页延迟创建工厂：首次导航到设置页时才解析 XAML。</param>
     /// <param name="shortPageFactory">短片页延迟创建工厂：首次导航到片段页时才解析 XAML。</param>
@@ -66,6 +69,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         FavoriteGroupViewModel favoriteGroups,
         BackupViewModel backup,
         IThumbnailService thumbnails,
+        IThumbnailDiskCache diskCache,
         GalleryPage galleryPage,
         Func<SettingsPage> settingsPageFactory,
         Func<ShortPage> shortPageFactory)
@@ -79,6 +83,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         ArgumentNullException.ThrowIfNull(favoriteGroups);
         ArgumentNullException.ThrowIfNull(backup);
         ArgumentNullException.ThrowIfNull(thumbnails);
+        ArgumentNullException.ThrowIfNull(diskCache);
         ArgumentNullException.ThrowIfNull(galleryPage);
         ArgumentNullException.ThrowIfNull(settingsPageFactory);
         ArgumentNullException.ThrowIfNull(shortPageFactory);
@@ -91,6 +96,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         _favoriteGroups = favoriteGroups;
         _backup = backup;
         _thumbnails = thumbnails;
+        _diskCache = diskCache;
         _galleryPage = galleryPage;
         _settingsPageFactory = settingsPageFactory;
         _shortPageFactory = shortPageFactory;

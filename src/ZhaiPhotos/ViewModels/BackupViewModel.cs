@@ -14,6 +14,7 @@ using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using ZhaiPhotos.Core.Abstractions;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Services;
 
 namespace ZhaiPhotos.ViewModels;
 
@@ -34,6 +35,7 @@ public sealed partial class BackupViewModel : ObservableObject
     private readonly CategoryViewModel _categories;
     private readonly FavoriteGroupViewModel _favoriteGroups;
     private readonly GalleryViewModel _gallery;
+    private readonly IThumbnailService _thumbnails;
 
     private bool _isBusy;
 
@@ -46,6 +48,7 @@ public sealed partial class BackupViewModel : ObservableObject
     /// <param name="categories">分类视图模型（导入后刷新分类与规则）。</param>
     /// <param name="favoriteGroups">收藏分组视图模型（导入后刷新分组）。</param>
     /// <param name="gallery">图库视图模型（导入后重新加载当前视图）。</param>
+    /// <param name="thumbnails">缩略图服务（导入后刷新收藏缓存豁免快照）。</param>
     public BackupViewModel(
         IUserDataBackupService backup,
         IDatabaseSnapshotService snapshots,
@@ -54,7 +57,8 @@ public sealed partial class BackupViewModel : ObservableObject
         SettingsViewModel settingsViewModel,
         CategoryViewModel categories,
         FavoriteGroupViewModel favoriteGroups,
-        GalleryViewModel gallery)
+        GalleryViewModel gallery,
+        IThumbnailService thumbnails)
     {
         ArgumentNullException.ThrowIfNull(backup);
         ArgumentNullException.ThrowIfNull(snapshots);
@@ -64,6 +68,7 @@ public sealed partial class BackupViewModel : ObservableObject
         ArgumentNullException.ThrowIfNull(categories);
         ArgumentNullException.ThrowIfNull(favoriteGroups);
         ArgumentNullException.ThrowIfNull(gallery);
+        ArgumentNullException.ThrowIfNull(thumbnails);
 
         _backup = backup;
         _snapshots = snapshots;
@@ -73,6 +78,7 @@ public sealed partial class BackupViewModel : ObservableObject
         _categories = categories;
         _favoriteGroups = favoriteGroups;
         _gallery = gallery;
+        _thumbnails = thumbnails;
     }
 
     /// <summary>导出结果的说明文本。</summary>
@@ -424,6 +430,7 @@ public sealed partial class BackupViewModel : ObservableObject
         await _categories.LoadAsync().ConfigureAwait(true);
         await _favoriteGroups.LoadAsync().ConfigureAwait(true);
         await _gallery.ReloadAsync().ConfigureAwait(true);
+        _thumbnails.NotifyFavoritesChanged();
     }
 
     private static string BuildImportSummary(UserDataImportResult result)

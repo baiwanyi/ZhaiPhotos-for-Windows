@@ -63,6 +63,11 @@ public sealed partial class MainWindow
         _isPostStartupMaintenanceStarted = true;
         StartupTrace.Mark("MainWindow.post-startup-maintenance");
 
+        // 首屏后校准磁盘缓存账本并刷新收藏键豁免快照：账本先按会话增量维护，
+        // 此处后台扫描既有总量，超限时才驱逐；收藏快照就绪前驱逐保守跳过。
+        _ = _diskCache.RefreshPinnedKeysAsync();
+        _ = _diskCache.CalibrateLedgerAsync();
+
         // 备份同步：应用非常驻，「每天/每周/每月」只能靠启动时判一次是否超期并补做。
         // fire-and-forget：同步失败只更新设置页状态文案，不影响启动路径。
         _ = _backup.RunStartupSyncIfDueAsync();

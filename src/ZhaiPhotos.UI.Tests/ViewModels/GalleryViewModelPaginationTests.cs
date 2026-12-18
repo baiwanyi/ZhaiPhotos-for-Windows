@@ -297,6 +297,8 @@ public sealed class GalleryViewModelPaginationTests
 
         public void Invalidate(long mediaId, string? contentHash, string path) { }
 
+        public void NotifyFavoritesChanged() { }
+
         public Task<(int Width, int Height)?> GetDimensionsAsync(
             string path, CancellationToken cancellationToken = default) =>
             Task.FromResult<(int, int)?>(null);

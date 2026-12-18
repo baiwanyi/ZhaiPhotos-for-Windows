@@ -60,6 +60,7 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
     private readonly IVideoMetadataReader _metadataReader;
     private readonly IVideoPlaybackItemFactory _playbackItemFactory;
     private readonly IMusicLibraryService _musicLibrary;
+    private readonly IThumbnailService _thumbnails;
     private readonly Random _random = new();
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly DispatcherQueueTimer _progressTimer;
@@ -116,6 +117,7 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
     /// <param name="metadataReader">视频元数据读取器，用于判定音轨与时长。</param>
     /// <param name="playbackItemFactory">播放项工厂。</param>
     /// <param name="musicLibrary">音乐库服务，提供背景音乐候选。</param>
+    /// <param name="thumbnails">缩略图服务，收藏集合变化时刷新缓存豁免快照。</param>
     /// <param name="dispatcherQueue">调度队列；为空时取当前线程队列。</param>
     public ShortViewModel(
         IMediaItemRepository mediaItems,
@@ -123,6 +125,7 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         IVideoMetadataReader metadataReader,
         IVideoPlaybackItemFactory playbackItemFactory,
         IMusicLibraryService musicLibrary,
+        IThumbnailService thumbnails,
         DispatcherQueue? dispatcherQueue = null)
     {
         ArgumentNullException.ThrowIfNull(mediaItems);
@@ -130,12 +133,14 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(metadataReader);
         ArgumentNullException.ThrowIfNull(playbackItemFactory);
         ArgumentNullException.ThrowIfNull(musicLibrary);
+        ArgumentNullException.ThrowIfNull(thumbnails);
 
         _mediaItems = mediaItems;
         _favorites = favorites;
         _metadataReader = metadataReader;
         _playbackItemFactory = playbackItemFactory;
         _musicLibrary = musicLibrary;
+        _thumbnails = thumbnails;
 
         var queue = dispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
         _dispatcherQueue = queue;
@@ -351,6 +356,7 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         }
 
         await _favorites.SetFavoriteAsync([hash], target);
+        _thumbnails.NotifyFavoritesChanged();
 
         _dispatcherQueue.TryEnqueue(() =>
         {

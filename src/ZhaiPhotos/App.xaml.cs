@@ -453,20 +453,21 @@ public partial class App : Application
         }
     }
 
-    /// <summary>构造收藏缩略图豁免键提供器：把收藏内容指纹转换为磁盘缓存键（h{hash}）。</summary>
+    /// <summary>构造收藏缩略图豁免键异步加载器：把收藏内容指纹转换为磁盘缓存键（h{hash}）。</summary>
     /// <param name="services">服务提供器；延迟解析收藏仓储，避免注册阶段产生依赖环。</param>
-    private static Func<IReadOnlySet<string>> CreatePinnedThumbnailKeyProvider(IServiceProvider services) => () =>
-    {
-        var hashes = services.GetRequiredService<IFavoriteRepository>()
-            .GetAllFavoriteHashesAsync()
-            .GetAwaiter()
-            .GetResult();
+    private static Func<CancellationToken, Task<IReadOnlySet<string>>> CreatePinnedThumbnailKeyLoader(
+        IServiceProvider services) =>
+        async cancellationToken =>
+        {
+            var hashes = await services.GetRequiredService<IFavoriteRepository>()
+                .GetAllFavoriteHashesAsync(cancellationToken)
+                .ConfigureAwait(false);
 
-        return hashes
-            .Where(hash => !string.IsNullOrWhiteSpace(hash))
-            .Select(hash => $"h{hash.Trim().ToLowerInvariant()}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-    };
+            return hashes
+                .Where(hash => !string.IsNullOrWhiteSpace(hash))
+                .Select(hash => $"h{hash.Trim().ToLowerInvariant()}")
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        };
 
     /// <summary>注册全部服务、视图模型与页面。</summary>
     /// <param name="connectionString">数据库连接字符串。</param>
@@ -487,11 +488,11 @@ public partial class App : Application
 
         // 缩略图磁盘缓存：LRU 2 GB。有损成品按 JPEG 编码（约 30–80 KB/条），容量由两千余条提升到数万条；
         // PNG 源仍保留无损编码。命中即跳过全量解码。
-        // 收藏条目的缩略图永久豁免驱逐与清理：通过提供器按收藏内容指纹（h{hash}）识别。
+        // 收藏条目的缩略图永久豁免驱逐与清理：通过后台加载器按收藏内容指纹（h{hash}）识别。
         services.AddSingleton<IThumbnailDiskCache>(sp => new ThumbnailDiskCache(
             AppPaths.ThumbnailCacheDirectory,
             2L * 1024 * 1024 * 1024,
-            CreatePinnedThumbnailKeyProvider(sp)));
+            CreatePinnedThumbnailKeyLoader(sp)));
 
         services.AddSingleton<IThumbnailService, ThumbnailService>();
         services.AddSingleton<IImageMetadataReader, ImageMetadataReader>();

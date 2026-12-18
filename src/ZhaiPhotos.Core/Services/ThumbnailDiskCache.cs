@@ -8,11 +8,12 @@
  *          缓存键改为媒体稳定标识（入库条目的主键 / 未入库条目的路径派生键），
  *          文件改名或移动不再让缓存整体失效；
  *          不在启动时递归枚举数万目录、不持有全量条目字典——十万级条目下这两项是主要瓶颈；
- *          容量账本在首次写入时惰性扫描一次建立，此后增量维护，超限时按文件访问时间驱逐；
+ *          容量账本写入时增量维护，首屏后由应用显式异步校准一次（扫描既有总量并合并扫描期增量）；
+ *          校准完成前不执行驱逐，校准后超限才按文件访问时间驱逐；
  *          条目头携带源文件 mtime + 大小指纹，源文件被编辑后旧缩略图自动失效；
  *          源文件不存在时仍允许命中并保留缓存，供缺失收藏展示缩略图；
  *          收藏条目的缓存（缓存键 h{content_hash}）永久豁免：容量驱逐与 Invalidate 均不删除，
- *          仅当收藏取消后才回归普通 LRU 管理；
+ *          仅当收藏取消后才回归普通 LRU 管理；豁免集合由缓存异步加载快照，未就绪时保守跳过；
  *          全部失败（磁盘满、权限、文件被占用）一律静默——磁盘缓存是加速层，
  *          任何故障都不允许影响主解码路径，最多退化为重新编码。
  */
@@ -20,6 +21,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using ZhaiPhotos.Core.Models;
+using ZhaiPhotos.Core.Utilities;
 
 namespace ZhaiPhotos.Core.Services;
 
@@ -44,16 +46,24 @@ public interface IThumbnailDiskCache
     /// <summary>删除指定媒体在全部档位上的条目。</summary>
     /// <param name="cacheKey">媒体稳定标识。</param>
     void Invalidate(string cacheKey);
+
+    /// <summary>校准容量账本：扫描磁盘既有条目总量并合并扫描期间的增量，完成后超限才执行驱逐。</summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task CalibrateLedgerAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>异步刷新收藏缓存键快照（h{内容指纹}），供驱逐与失效豁免判定；加载完成前保守跳过。</summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task RefreshPinnedKeysAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>基于文件系统目录的缩略图缓存实现。</summary>
 /// <remarks>
 /// 分桶：两级各取 2 个十六进制字符，共 256 × 256 = 65536 个叶目录；同一媒体的全部档位聚在同一桶内，
 /// 删除的局部性好。读取时按缓存键直接定址查盘，重启后首屏无需等待任何扫描。
-/// 访问序：每次命中按节流阈值回写文件 LastWriteTimeUtc，跨进程持久；容量账本首次写入时惰性扫描建立，
-/// 此后原子增量维护，超限时才枚举目录驱逐到 90%。
+/// 访问序：每次命中按节流阈值回写文件 LastWriteTimeUtc，跨进程持久；容量账本写入时增量维护，
+/// 首屏后经 CalibrateLedgerAsync 显式校准一次既有总量，超限时才枚举目录驱逐到 90%。
 /// </remarks>
-public sealed class ThumbnailDiskCache : IThumbnailDiskCache
+public sealed class ThumbnailDiskCache : IThumbnailDiskCache, IDisposable
 {
     /// <summary>条目指纹头长度：源文件 mtime（8 字节）+ 源文件大小（8 字节）。</summary>
     private const int HeaderLength = 16;
@@ -70,9 +80,6 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// <summary>命中 touch 节流阈值：磁盘 LastWriteTime 仅作为跨会话访问序代理。</summary>
     private static readonly TimeSpan TouchThrottle = TimeSpan.FromSeconds(60);
 
-    /// <summary>收藏缓存键集合的刷新间隔：Invalidate 批量清理时避免逐条查询存储。</summary>
-    private const long PinnedRefreshIntervalMs = 2000;
-
     /// <summary>无法降到目标容量（多为收藏条目占满）时的驱逐退避时长，避免每次写入都全量枚举目录。</summary>
     private const long EvictionRetryBackoffMs = 60_000;
 
@@ -81,14 +88,17 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     private readonly string _directory;
     private readonly object _ledgerGate = new();
     private long _totalBytes;
-    private bool _ledgerInitialized;
+    private bool _ledgerCalibrated;
+    private bool _calibrationInProgress;
     private long _nextEvictionAllowedAt;
 
-    /// <summary>收藏缓存键提供器：返回需永久豁免驱逐与清理的缓存键（h{内容指纹}）。</summary>
-    private readonly Func<IReadOnlySet<string>>? _pinnedKeysProvider;
+    /// <summary>收藏缓存键异步加载器：返回需永久豁免驱逐与清理的缓存键（h{内容指纹}）。</summary>
+    /// <remarks>绝不在驱逐 / 失效路径同步调用；仅由 RefreshPinnedKeysAsync 在后台拉取并更新快照。</remarks>
+    private readonly Func<CancellationToken, Task<IReadOnlySet<string>>>? _pinnedKeysLoader;
     private readonly object _pinGate = new();
+    private readonly SemaphoreSlim _pinnedRefreshGate = new(1, 1);
     private IReadOnlySet<string> _pinnedKeys = EmptyPinnedKeys;
-    private long _pinnedFetchedAt;
+    private bool _pinnedKeysLoaded;
 
     /// <summary>路径哈希统一使用 UTF-8：跨进程 / 跨机器结果一致。</summary>
     private static readonly System.Text.Encoding TextEncoding = System.Text.Encoding.UTF8;
@@ -96,18 +106,18 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     /// <summary>初始化磁盘缓存。</summary>
     /// <param name="directory">条目存放目录。</param>
     /// <param name="capacityBytes">LRU 容量（字节）。</param>
-    /// <param name="pinnedKeysProvider">收藏缓存键提供器；返回的缓存键在驱逐与 Invalidate 时均受保护。</param>
+    /// <param name="pinnedKeysLoader">收藏缓存键异步加载器；返回的缓存键在驱逐与 Invalidate 时均受保护。</param>
     public ThumbnailDiskCache(
         string directory,
         long capacityBytes,
-        Func<IReadOnlySet<string>>? pinnedKeysProvider = null)
+        Func<CancellationToken, Task<IReadOnlySet<string>>>? pinnedKeysLoader = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentOutOfRangeException.ThrowIfLessThan(capacityBytes, HeaderLength);
 
         _directory = directory;
         _capacityBytes = capacityBytes;
-        _pinnedKeysProvider = pinnedKeysProvider;
+        _pinnedKeysLoader = pinnedKeysLoader;
     }
 
     /// <inheritdoc />
@@ -201,10 +211,8 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
             return;
         }
 
-        if (RecordEntry(entrySize, previousLength) > _capacityBytes)
-        {
-            Evict();
-        }
+        RecordEntry(entrySize, previousLength);
+        EvictIfNeeded();
     }
 
     /// <inheritdoc />
@@ -212,8 +220,14 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
 
+        // 收藏豁免快照尚未加载：无法判定该键是否受保护，暂不删除，避免误删收藏缓存。
+        if (_pinnedKeysLoader is not null && !IsPinnedKeysReady())
+        {
+            return;
+        }
+
         // 收藏条目的缓存永久豁免：即使调用方遗漏收藏判定，也不允许删除其缓存。
-        if (GetPinnedKeys(forceRefresh: false).Contains(cacheKey))
+        if (GetPinnedKeys().Contains(cacheKey))
         {
             return;
         }
@@ -227,32 +241,23 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         }
     }
 
-    /// <summary>登记条目大小并累加总量；首次写入时惰性扫描目录建立账本。</summary>
+    /// <summary>增量记账：写入/覆盖写按「新-旧」调整总量；校准前只反映本会话净变化。</summary>
     /// <param name="entrySize">本次写入后的条目字节数。</param>
     /// <param name="previousLength">写入前该条目的字节数；覆盖写时为旧值，新条目为 0。</param>
-    private long RecordEntry(long entrySize, long previousLength)
+    private void RecordEntry(long entrySize, long previousLength)
     {
         lock (_ledgerGate)
         {
-            if (!_ledgerInitialized)
-            {
-                // 扫描时本次写入已在盘上，直接以其为准，不再叠加增量。
-                _totalBytes = ScanTotalBytes();
-                _ledgerInitialized = true;
-            }
-            else
-            {
-                // 覆盖写时旧字节不计入新增，避免总量虚高提前触发驱逐。
-                _totalBytes += entrySize - previousLength;
-            }
-
-            return _totalBytes;
+            // 覆盖写时旧字节不计入新增，避免总量虚高提前触发驱逐。
+            _totalBytes += entrySize - previousLength;
         }
     }
 
     /// <summary>首次写入时扫描目录得到实际占用；不在启动时调用，避免阻塞首屏。</summary>
     private long ScanTotalBytes()
     {
+        StartupTrace.Mark("DiskCache.scan.begin");
+
         try
         {
             var options = new EnumerationOptions
@@ -261,12 +266,16 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
                 IgnoreInaccessible = true
             };
 
-            return Directory
+            var total = Directory
                 .EnumerateFiles(_directory, "*.px", options)
                 .Sum(file => FileExistsLength(file));
+            StartupTrace.Mark("DiskCache.scan.end", $"{total / (1024 * 1024)} MB");
+
+            return total;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            StartupTrace.Mark("DiskCache.scan.failed");
             return 0;
         }
     }
@@ -284,7 +293,7 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         }
     }
 
-    /// <summary>删除文件或目录条目并同步扣减账本；账本未初始化时不扣减。</summary>
+    /// <summary>删除文件或目录条目并同步扣减账本；账本未校准时同样记录会话净变化。</summary>
     private void DeleteAndAdjustLedger(string path)
     {
         var size = FileExistsLength(path);
@@ -300,10 +309,7 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
 
             lock (_ledgerGate)
             {
-                if (_ledgerInitialized)
-                {
-                    _totalBytes -= size;
-                }
+                _totalBytes -= size;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -385,13 +391,107 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         }
     }
 
+    /// <inheritdoc />
+    public void Dispose() => _pinnedRefreshGate.Dispose();
+
+    /// <inheritdoc />
+    public async Task CalibrateLedgerAsync(CancellationToken cancellationToken = default)
+    {
+        long baseline;
+
+        lock (_ledgerGate)
+        {
+            if (_ledgerCalibrated || _calibrationInProgress)
+            {
+                return;
+            }
+
+            _calibrationInProgress = true;
+            baseline = _totalBytes;
+        }
+
+        try
+        {
+            var scannedTotal = await Task.Run(ScanTotalBytes, cancellationToken).ConfigureAwait(false);
+
+            lock (_ledgerGate)
+            {
+                // 扫描期间可能有并发写入/删除：并入相对扫描起点的净变化。
+                _totalBytes = Math.Max(0, scannedTotal + (_totalBytes - baseline));
+                _ledgerCalibrated = true;
+            }
+
+            StartupTrace.Mark("DiskCache.calibrated", $"{_totalBytes / (1024 * 1024)} MB");
+        }
+        finally
+        {
+            lock (_ledgerGate)
+            {
+                _calibrationInProgress = false;
+            }
+        }
+
+        EvictIfNeeded();
+    }
+
+    /// <inheritdoc />
+    public async Task RefreshPinnedKeysAsync(CancellationToken cancellationToken = default)
+    {
+        if (_pinnedKeysLoader is null)
+        {
+            return;
+        }
+
+        await _pinnedRefreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            var keys = await _pinnedKeysLoader(cancellationToken).ConfigureAwait(false);
+
+            lock (_pinGate)
+            {
+                _pinnedKeys = new HashSet<string>(keys, StringComparer.OrdinalIgnoreCase);
+                _pinnedKeysLoaded = true;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 存储读取失败时保留上次成功的豁免集合；未成功加载前驱逐保持保守跳过。
+        }
+        finally
+        {
+            _pinnedRefreshGate.Release();
+        }
+
+        EvictIfNeeded();
+    }
+
+    /// <summary>校准账本已就绪且超限时执行驱逐；未校准前账本只有会话增量，不能据此驱逐既有缓存。</summary>
+    private void EvictIfNeeded()
+    {
+        lock (_ledgerGate)
+        {
+            if (!_ledgerCalibrated || _totalBytes <= _capacityBytes)
+            {
+                return;
+            }
+        }
+
+        Evict();
+    }
+
     /// <summary>按访问时间从旧到新驱逐，直到总量降到容量的 90%。</summary>
     /// <remarks>
-    /// 扫描只在写入超限时触发，故不会像旧实现那样在启动时递归枚举全部桶目录；
+    /// 仅在账本校准后且仍超限时由写入/校准/收藏快照刷新触发，不在首写路径扫描全部桶目录；
     /// 候选按时间排序，逐个删除并扣减记账，删除失败的文件由下次驱逐再回收。
     /// </remarks>
     private void Evict()
     {
+        if (!_ledgerCalibrated || (_pinnedKeysLoader is not null && !IsPinnedKeysReady()))
+        {
+            return;
+        }
+
         var now = Environment.TickCount64;
 
         if (now < _nextEvictionAllowedAt)
@@ -400,7 +500,8 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         }
 
         var target = (long)(_capacityBytes * EvictionTargetRatio);
-        var pinnedPaths = BuildPinnedPaths(GetPinnedKeys(forceRefresh: true));
+        StartupTrace.Mark("DiskCache.evict.begin", $"{_totalBytes / (1024 * 1024)} MB");
+        var pinnedPaths = BuildPinnedPaths(GetPinnedKeys());
 
         FileInfo[] candidates;
 
@@ -422,6 +523,8 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         {
             return;
         }
+
+        StartupTrace.Mark("DiskCache.evict.enumerated", $"{candidates.Length} 个文件");
 
         foreach (var candidate in candidates)
         {
@@ -464,40 +567,30 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
                 _nextEvictionAllowedAt = Environment.TickCount64 + EvictionRetryBackoffMs;
             }
         }
+
+        StartupTrace.Mark("DiskCache.evict.end", $"{_totalBytes / (1024 * 1024)} MB");
     }
 
-    /// <summary>取收藏缓存键集合：带短 TTL 缓存，驱逐时强制刷新；查询失败沿用上次成功结果。</summary>
-    /// <param name="forceRefresh">是否强制向提供器重新拉取。</param>
-    private IReadOnlySet<string> GetPinnedKeys(bool forceRefresh)
+    /// <summary>取当前收藏豁免键快照：不查库、不阻塞；由 RefreshPinnedKeysAsync 在后台刷新。</summary>
+    private IReadOnlySet<string> GetPinnedKeys()
     {
-        if (_pinnedKeysProvider is null)
+        if (_pinnedKeysLoader is null)
         {
             return EmptyPinnedKeys;
         }
 
-        var now = Environment.TickCount64;
-
         lock (_pinGate)
         {
-            if (!forceRefresh && _pinnedFetchedAt != 0 && now - _pinnedFetchedAt < PinnedRefreshIntervalMs)
-            {
-                return _pinnedKeys;
-            }
-
-            try
-            {
-                var keys = _pinnedKeysProvider();
-                _pinnedKeys = keys is null
-                    ? EmptyPinnedKeys
-                    : new HashSet<string>(keys, StringComparer.OrdinalIgnoreCase);
-            }
-            catch (Exception)
-            {
-                // 存储读取失败时保留上次成功的豁免集合，宁可少驱逐也不误删收藏缓存。
-            }
-
-            _pinnedFetchedAt = now;
             return _pinnedKeys;
+        }
+    }
+
+    /// <summary>收藏豁免快照是否已成功加载过至少一次。</summary>
+    private bool IsPinnedKeysReady()
+    {
+        lock (_pinGate)
+        {
+            return _pinnedKeysLoaded;
         }
     }
 
@@ -537,10 +630,7 @@ public sealed class ThumbnailDiskCache : IThumbnailDiskCache
         {
             lock (_ledgerGate)
             {
-                if (_ledgerInitialized)
-                {
-                    _totalBytes -= size;
-                }
+                _totalBytes -= size;
             }
         }
     }

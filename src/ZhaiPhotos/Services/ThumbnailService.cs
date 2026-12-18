@@ -107,6 +107,9 @@ public interface IThumbnailService
     /// <param name="path">媒体文件完整路径。</param>
     void Invalidate(long mediaId, string? contentHash, string path);
 
+    /// <summary>收藏集合已变化：通知磁盘缓存后台刷新收藏键豁免快照（不阻塞调用线程）。</summary>
+    void NotifyFavoritesChanged();
+
     /// <summary>
     /// 仅释放内存位图，保留磁盘条目。用于切换视图 / 列表瘦身等「回收内存」场景：
     /// 源内容并未失效，磁盘成品仍可随时重建位图；若此处连磁盘一并清除，
@@ -515,6 +518,18 @@ public sealed class ThumbnailService : IThumbnailService, IDisposable
         // 磁盘条目同步删除：Invalidate 语义是「源内容已失效」，两层数据必须同时清。
         // 磁盘侧失败静默，残留条目由指纹校验或 LRU 驱逐兜底。
         _diskCache?.Invalidate(BuildDiskCacheKey(contentHash, mediaId, path));
+    }
+
+    /// <inheritdoc />
+    public void NotifyFavoritesChanged()
+    {
+        if (_diskCache is null)
+        {
+            return;
+        }
+
+        // 收藏集合变化后异步刷新磁盘缓存的豁免快照；快照到位前的失效与驱逐由缓存保守跳过。
+        _ = _diskCache.RefreshPinnedKeysAsync();
     }
 
     /// <summary>构造磁盘缓存键：有内容指纹按指纹定址（跨目录/缺失收藏稳定），其次主键，未入库条目回落完整路径。</summary>
