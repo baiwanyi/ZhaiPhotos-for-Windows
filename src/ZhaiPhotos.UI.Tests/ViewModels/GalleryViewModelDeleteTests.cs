@@ -100,6 +100,10 @@ public sealed class GalleryViewModelDeleteTests
             IReadOnlyList<MediaMetadataUpdate> updates,
             CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        public Task UpdateDimensionsOnlyAsync(
+            IReadOnlyList<(long Id, int Width, int Height)> updates,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task<IReadOnlyList<MediaItem>> GetHashPendingAsync(
             int limit, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<MediaItem>>([]);

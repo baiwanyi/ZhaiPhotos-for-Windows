@@ -1,8 +1,9 @@
 <!--
     缩略图展示控件的默认模板与视觉状态。
-    图片层与失败占位层拉伸填满容器；骨架层则按宽高比居中贴合（尺寸由代码按 Uniform 规则计算，
-    见 UpdateSkeletonBounds），使占位形状与图片实际渲染区域重合，
-    故无需为网格视图的正方形格子与自适应视图的变高条目分别定义尺寸。
+    图片层与失败占位层拉伸填满容器；骨架层有两种模式：默认按宽高比居中贴合（代码按 Uniform
+    规则计算，见 UpdateSkeletonBounds），SkeletonFillsContainer 时清除本地尺寸、由模板的
+    Stretch / Stretch 驱动，使其比例与等高布局分配的容器严格同源。
+    两种模式均使占位形状与图片实际渲染区域重合，无需为方形格子与变高条目分别定义尺寸。
 
     状态机要点（各状态的取舍见其上方注释）：
       · 四个状态：Inactive（容器回收停靠）/ Loading（静态骨架）/ Loaded（图片可见）/ Failed（占位层）。
@@ -30,10 +31,11 @@
             <Setter.Value>
                 <ControlTemplate TargetType="controls:ThumbnailPresenter">
                     <Grid>
-                        <!-- 骨架屏：尺寸由代码按 AspectRatio Fit 到容器内（算法与 ImageBrush 的
+                        <!-- 骨架屏：默认由代码按 AspectRatio Fit 到容器内（算法与 ImageBrush 的
                              Stretch="Uniform" 完全一致），使占位形状与图片实际渲染区域严格重合。
-                             若像普通容器那样填满，正方形格子里的 3:2 图片会出现
-                             「满块灰 → 中间一条图」的形状跳变。
+                             SkeletonFillsContainer 时代码清除本地尺寸，本层的 Stretch / Stretch
+                             直接跟随容器——等高布局已按宽高比分配容器，骨架随之同源，避免
+                             写死像素时的 SizeChanged 时序滞后与容器复用残留。
                              骨架为静态半透明。 -->
                         <Border x:Name="SkeletonLayer"
                                 HorizontalAlignment="Stretch"

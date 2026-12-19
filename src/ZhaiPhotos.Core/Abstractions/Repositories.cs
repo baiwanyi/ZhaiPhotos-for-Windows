@@ -142,6 +142,18 @@ public interface IMediaItemRepository
     Task UpdateMetadataBatchAsync(
         IReadOnlyList<MediaMetadataUpdate> updates,
         CancellationToken cancellationToken = default);
+
+    /// <summary>只批量写入宽高，不触碰 metadata_state / duration_ms，单个事务内完成。</summary>
+    /// <param name="updates">(条目主键, 宽, 高) 集合；宽高须为正数。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <remarks>
+    /// 供显示前文件头探测的结果落库：视频时长可能尚未由后台回填，若走
+    /// <see cref="UpdateMetadataBatchAsync"/> 会把 metadata_state 置为 Completed 而永久挡住时长回填。
+    /// 宽高与元数据状态是两条独立管线，本方法让宽高先行落库、下次冷启动不再从 1:1 方图起步。
+    /// </remarks>
+    Task UpdateDimensionsOnlyAsync(
+        IReadOnlyList<(long Id, int Width, int Height)> updates,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>媒体库扫描源仓储。</summary>

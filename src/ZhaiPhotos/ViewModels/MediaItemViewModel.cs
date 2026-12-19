@@ -206,7 +206,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
         if (!hadDimensions && width is > 0 && height is > 0)
         {
-            OnPropertyChanged(nameof(AspectRatio));
+            NotifyAspectRatioChanged();
         }
     }
 
@@ -327,12 +327,17 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
         }
     }
 
-    /// <summary>宽高比变更的去重通知：值不变时静默，避免驱动布局面板空转重测。</summary>
+    /// <summary>宽高比变更的去重通知：值不变时静默，值变化时广播纪元触发布局重建。</summary>
     /// <remarks>
     /// 布局几何只取决于宽高比。该值在预取或索引尺寸就位后即稳定，此后位图更换、
     /// 升级解码都不改变它；若仍逐次通知，面板每次都全量重排（不做虚拟化），
     /// 与「回写显示尺寸 → 触发再解码」叠加会形成正反馈，是布局循环的温床。
     /// 首次通知必发（哨兵为 NaN），保证初始绑定之后的布局能拿到真实比值。
+    /// <para>
+    /// 除常规 INPC 外必须广播 <see cref="AspectRatioEpoch"/>：VirtualizingLayout 无法订阅条目
+    /// 属性通知，行表只在调用方显式失效时重建。纪元把「宽高比写回 → 布局重建」收敛到唯一入口，
+    /// 使新增的异步回填路径无需再各自记得通知布局。
+    /// </para>
     /// </remarks>
     private void NotifyAspectRatioChanged()
     {
@@ -345,6 +350,7 @@ public sealed partial class MediaItemViewModel : ObservableObject, IAspectRatioI
 
         _notifiedAspectRatio = ratio;
         OnPropertyChanged(nameof(AspectRatio));
+        AspectRatioEpoch.NotifyChanged();
     }
 
     /// <summary>按像素尺寸计算钳制后的宽高比。</summary>

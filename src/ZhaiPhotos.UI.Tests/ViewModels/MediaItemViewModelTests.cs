@@ -115,6 +115,60 @@ public sealed class MediaItemViewModelTests
     }
 
     [Fact]
+    public void SetDimensions_宽高比变化_广播纪元()
+    {
+        var item = CreateItem();
+        var before = AspectRatioEpoch.Current;
+        var broadcasts = 0;
+        void OnChanged(object? sender, EventArgs e) => broadcasts++;
+        AspectRatioEpoch.Changed += OnChanged;
+
+        try
+        {
+            item.SetDimensions(1600, 900);
+
+            Assert.Equal(before + 1, AspectRatioEpoch.Current);
+            Assert.Equal(1, broadcasts);
+        }
+        finally
+        {
+            AspectRatioEpoch.Changed -= OnChanged;
+        }
+    }
+
+    [Fact]
+    public void SetIndexedItem_索引带来尺寸_广播纪元()
+    {
+        var item = CreateItem();
+        var before = AspectRatioEpoch.Current;
+
+        item.SetIndexedItem(new MediaItem
+        {
+            Id = 1,
+            Path = item.Item.Path,
+            FileName = item.FileName,
+            Kind = MediaKind.Image,
+            Width = 1920,
+            Height = 1080
+        });
+
+        Assert.Equal(before + 1, AspectRatioEpoch.Current);
+        Assert.Equal(16.0 / 9.0, item.AspectRatio, precision: 4);
+    }
+
+    [Fact]
+    public void SetDimensions_同值重复写入_不广播纪元()
+    {
+        var item = CreateItem();
+        item.SetDimensions(1600, 900);
+        var afterFirst = AspectRatioEpoch.Current;
+
+        item.SetDimensions(1600, 900);
+
+        Assert.Equal(afterFirst, AspectRatioEpoch.Current);
+    }
+
+    [Fact]
     public async Task EnsureThumbnailAsync_解码尺寸取显示区最长边()
     {
         int? requestedSize = null;

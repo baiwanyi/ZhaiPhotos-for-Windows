@@ -1163,7 +1163,11 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 ApplyDimensions(_folderOrdered, _folderIndexed, 0, headCount, headDimensions!);
                 var existingByPath = Items.ToDictionary(
                     item => item.Item.Path, item => item, StringComparer.OrdinalIgnoreCase);
-                var fullPage = BuildFolderVms(headFiles!, existingByPath);
+
+                // 必须从已补齐尺寸的权威清单取切片：headFiles 是探测前的副本，ApplyDimensions
+                // 只替换 ordered 中的 record 实例，副本仍指向无宽高的旧对象；用它建 VM 会让
+                // 未索引条目拿到 1:1 兜底比例，等高视图整行退化成方图。
+                var fullPage = BuildFolderVms(_folderOrdered.GetRange(0, headCount), existingByPath);
                 pending = [.. fullPage.Where(item => !existingByPath.ContainsKey(item.Item.Path))];
                 ReplaceItemsCore(fullPage);
                 IsQuerying = false;
@@ -1295,6 +1299,7 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         }
 
         var updates = new List<MediaMetadataUpdate>(dimensions.Count);
+        var dimensionOnly = new List<(long Id, int Width, int Height)>(dimensions.Count);
 
         foreach (var (path, size) in dimensions)
         {
@@ -1321,9 +1326,11 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
 
             var stateSource = stored ?? source;
 
-            // 元数据回写会同时置 Completed：视频尚无时长时交回后台回填，避免把时长永久钉成 null。
+            // 视频缺时长时不能走元数据批量回写：它会把 metadata_state 置为 Completed，
+            // 挡住后台时长回填。但宽高属于独立管线，必须落库，否则下次冷启动又从 1:1 起步。
             if (stateSource.Kind == MediaKind.Video && stateSource.DurationMs is null)
             {
+                dimensionOnly.Add((id, size.Width, size.Height));
                 continue;
             }
 
@@ -1333,14 +1340,22 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
                 DateTimeOffset.UtcNow));
         }
 
-        if (updates.Count == 0)
+        if (updates.Count == 0 && dimensionOnly.Count == 0)
         {
             return;
         }
 
         try
         {
-            await _mediaItems.UpdateMetadataBatchAsync(updates, cancellationToken).ConfigureAwait(false);
+            if (updates.Count > 0)
+            {
+                await _mediaItems.UpdateMetadataBatchAsync(updates, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (dimensionOnly.Count > 0)
+            {
+                await _mediaItems.UpdateDimensionsOnlyAsync(dimensionOnly, cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

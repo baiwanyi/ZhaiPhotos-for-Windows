@@ -8,8 +8,9 @@
  *          realize 的条目在排列时回写实际显示尺寸（IDisplaySizeAware）；
  *          行内缩放因子钳制 [0.5, 1.5]，末行同样拉伸填满行宽。
  * 关键约束：行表按「集合版本 / 可用宽度 / 脏标记」失效重建，重建为 O(n) 纯 CLR 读取；
- *          VirtualizingLayout 无条目 INPC 订阅机制，宽高比异步写回后须由调用方调
- *          InvalidateRows 触发重建；未 realize 行按已建行表参与 Extent（无估算抖动）；
+ *          VirtualizingLayout 无条目 INPC 订阅机制，故订阅 AspectRatioEpoch 在宽高比
+ *          异步写回时自动置脏重建，新增回填路径无需逐一记得调 InvalidateRows；
+ *          未 realize 行按已建行表参与 Extent（无估算抖动）；
  *          GetOrCreateElementAt 用默认选项，滚出 RealizationRect 的元素由宿主自动回收；
  *          Arrange 复用 measure 阶段记录的 realized 映射（VirtualizingLayoutContext 无
  *          GetElementAt，经 context.LayoutState 跨阶段传递）；
@@ -104,14 +105,19 @@ public sealed class JustifiedVirtualizingLayout : VirtualizingLayout
     {
         context.LayoutState = new RowTableState();
         LayoutContextCurrent = (RowTableState)context.LayoutState;
+        AspectRatioEpoch.Changed += OnAspectRatioChanged;
     }
 
     /// <inheritdoc />
     protected override void UninitializeForContextCore(VirtualizingLayoutContext context)
     {
+        AspectRatioEpoch.Changed -= OnAspectRatioChanged;
         context.LayoutState = null;
         LayoutContextCurrent = null;
     }
+
+    /// <summary>宽高比变更纪元回调：标记行表过期并请求重新测量。</summary>
+    private void OnAspectRatioChanged(object? sender, EventArgs e) => InvalidateRows();
 
     /// <summary>测量：按需重建行几何表，realize 视口覆盖行的条目并按行表尺寸测量。</summary>
     /// <remarks>布局 pass 内的托管异常在 XAML 中表现为 fail-fast（0xc000027b，无托管堆栈），

@@ -87,6 +87,28 @@ public sealed class GalleryViewModelTests
         /// <summary>元数据批量回写记录，供首屏尺寸补写断言。</summary>
         public List<MediaMetadataUpdate> MetadataUpdates { get; } = [];
 
+        /// <summary>只更新宽高的调用记录，供缺时长视频尺寸落库断言。</summary>
+        public List<(long Id, int Width, int Height)> DimensionOnlyUpdates { get; } = [];
+
+        public Task UpdateDimensionsOnlyAsync(
+            IReadOnlyList<(long Id, int Width, int Height)> updates,
+            CancellationToken cancellationToken = default)
+        {
+            DimensionOnlyUpdates.AddRange(updates);
+
+            foreach (var (id, width, height) in updates)
+            {
+                var index = Items.FindIndex(item => item.Id == id);
+
+                if (index >= 0)
+                {
+                    Items[index] = Items[index] with { Width = width, Height = height };
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
         public Task UpdateMetadataBatchAsync(
             IReadOnlyList<MediaMetadataUpdate> updates,
             CancellationToken cancellationToken = default)
@@ -721,7 +743,7 @@ public sealed class GalleryViewModelTests
     }
 
     [Fact]
-    public async Task ApplyMediaFolderFilterAsync_缺时长视频_不写已完成元数据()
+    public async Task ApplyMediaFolderFilterAsync_缺时长视频_宽高单独落库且不写已完成元数据()
     {
         var lazyIndex = new StubFolderLazyIndexService();
         var repository = new InMemoryMediaItemRepository();
@@ -738,7 +760,12 @@ public sealed class GalleryViewModelTests
 
         Assert.Equal(1280.0 / 720.0, Assert.Single(viewModel.Items).AspectRatio, precision: 4);
         Assert.Empty(repository.MetadataUpdates);
+        Assert.Equal([(102L, 1280, 720)], repository.DimensionOnlyUpdates);
         Assert.Null(Assert.Single(repository.Items).DurationMs);
+
+        // 宽高必须落库：下次冷启动直接命中索引比例，不再从 1:1 方图起步。
+        Assert.Equal(1280, Assert.Single(repository.Items).Width);
+        Assert.Equal(720, Assert.Single(repository.Items).Height);
     }
 
     [Fact]

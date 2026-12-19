@@ -1020,6 +1020,10 @@ public sealed class WebAccessServerTests
         public Task UpdateMetadataBatchAsync(
             IReadOnlyList<MediaMetadataUpdate> updates, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task UpdateDimensionsOnlyAsync(
+            IReadOnlyList<(long Id, int Width, int Height)> updates,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
     /// <summary>收藏分组桩仓储：只提供列表查询，写操作在只读 Web 服务中不可达。</summary>

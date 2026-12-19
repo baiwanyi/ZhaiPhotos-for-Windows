@@ -816,6 +816,52 @@ public sealed class SqliteMediaItemRepository : IMediaItemRepository
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc />
+    public async Task UpdateDimensionsOnlyAsync(
+        IReadOnlyList<(long Id, int Width, int Height)> updates,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(updates);
+
+        if (updates.Count == 0)
+        {
+            return;
+        }
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+
+        // 只更新宽高两列：metadata_state 与 duration_ms 由后台回填管线独占，
+        // 显示前探测若置 Completed，缺时长的视频将永久不再进入回填队列。
+        command.CommandText = """
+            UPDATE media_items
+            SET width  = @width,
+                height = @height
+            WHERE id = @id;
+            """;
+
+        var idParam = command.Parameters.Add("@id", SqliteType.Integer);
+        var widthParam = command.Parameters.Add("@width", SqliteType.Integer);
+        var heightParam = command.Parameters.Add("@height", SqliteType.Integer);
+
+        foreach (var (id, width, height) in updates)
+        {
+            idParam.Value = id;
+            widthParam.Value = width;
+            heightParam.Value = height;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// 按需构建查询谓词并绑定对应参数；供列表查询与计数共用。
     /// </summary>

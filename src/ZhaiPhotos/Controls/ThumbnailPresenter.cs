@@ -319,11 +319,15 @@ public sealed class ThumbnailPresenter : Control
         }
     }
 
-    /// <summary>计算骨架层尺寸：默认按图片渲染区域贴合，方形网格模式填满容器。</summary>
+    /// <summary>计算骨架层尺寸：默认按图片渲染区域贴合，SkeletonFillsContainer 时交给容器驱动。</summary>
     /// <remarks>
     /// 默认算法与 <c>Image</c> 的 <c>Stretch="Uniform"</c> 一致：取容器内接的最大等比矩形并居中。
     /// 形状一旦不一致，正方形格子里的 3:2 图片旁会露出骨架灰边，观感即为抖动。
-    /// SkeletonFillsContainer 时直接填满容器（方形格子的 1:1 布局单元）。
+    /// <para>
+    /// SkeletonFillsContainer 时清除 Width / Height（置 NaN），恢复模板的 Stretch / Stretch，
+    /// 让骨架尺寸直接跟随容器。等高视图中容器由布局按宽高比分配，骨架比例因此与容器、图片
+    /// 渲染区严格同源；写死像素会依赖 SizeChanged 回调时机，且容器复用时可能残留旧尺寸。
+    /// </para>
     /// </remarks>
     private void UpdateSkeletonBounds()
     {
@@ -343,8 +347,10 @@ public sealed class ThumbnailPresenter : Control
 
         if (SkeletonFillsContainer)
         {
-            _skeletonLayer.Width = availableWidth;
-            _skeletonLayer.Height = availableHeight;
+            // 清除本地尺寸让模板的 Stretch / Stretch 生效：骨架跟随容器，比例与布局分配同源。
+            // 不写死像素——否则宽高比异步变化后需等 SizeChanged 再校正一次，容器复用时还会残留旧尺寸。
+            _skeletonLayer.Width = double.NaN;
+            _skeletonLayer.Height = double.NaN;
             return;
         }
 
