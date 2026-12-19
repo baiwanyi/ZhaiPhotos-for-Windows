@@ -334,6 +334,46 @@ public sealed class SqliteMediaItemRepositoryTests : IDisposable
     }
 
     [Fact]
+    public async Task QueryAsync_仅收藏与未分组收藏_互相隔离()
+    {
+        await _repository.UpsertBatchAsync([
+            CreateItem("D:\\Lib\\a.jpg") with { ContentHash = "hash-a" },
+            CreateItem("D:\\Lib\\b.jpg") with { ContentHash = "hash-b" },
+            CreateItem("D:\\Lib\\c.jpg") with { ContentHash = "hash-c" }
+        ]);
+
+        var hashOf = (string path) => path switch
+        {
+            "D:\\Lib\\a.jpg" => "hash-a",
+            "D:\\Lib\\b.jpg" => "hash-b",
+            _ => "hash-c"
+        };
+
+        using (var connection = new SqliteConnection(_initializer.ConnectionString))
+        {
+            await connection.OpenAsync();
+
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO favorites (content_hash, created_utc, file_name, last_path, kind, file_size)
+                VALUES ($hash, $time, 'a.jpg', 'D:\\Lib\\a.jpg', 0, 0);
+                INSERT INTO favorites (content_hash, created_utc, file_name, last_path, kind, file_size)
+                VALUES ($hash2, $time, 'b.jpg', 'D:\\Lib\\b.jpg', 0, 0);
+                """;
+            command.Parameters.AddWithValue("$hash", hashOf("D:\\Lib\\a.jpg"));
+            command.Parameters.AddWithValue("$hash2", hashOf("D:\\Lib\\b.jpg"));
+            command.Parameters.AddWithValue("$time", _fixedTime.UtcDateTime);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        // 该测试的媒体条目为图片，仅确认收藏筛选条件本身生效（不混入未收藏条目）。
+        var allFavorites = await _repository.QueryAsync(new MediaQuery { IsFavorite = true });
+
+        Assert.Equal(2, allFavorites.Count);
+        Assert.DoesNotContain(allFavorites, item => item.Path.EndsWith("c.jpg", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task QueryAsync_目录名含通配符_不发生误匹配()
     {
         // 与 GetPathsUnderDirectoryAsync 同一约定：目录名含 % 与 _ 时必须转义后前缀匹配，

@@ -1,5 +1,5 @@
 /**
- * 回收站辅助：将文件或文件夹移入系统回收站而非永久删除。
+ * 回收站辅助：将单个媒体文件移入系统回收站而非永久删除。
  * 职责：封装 Microsoft.VisualBasic.FileIO.FileSystem 的回收站删除——
  *      这是官方对已弃用 SHFileOperation 的继任路径，内部经 Shell API 执行并正确处理长路径；
  *      同时提供 IRecycleBinService 抽象供视图模型注入（单元测试以桩替换，不触碰真实回收站）。
@@ -17,8 +17,8 @@ namespace ZhaiPhotos.Services;
 /// <summary>回收站操作抽象：视图模型依赖本接口而非静态类，保证删除链路可离线测试。</summary>
 public interface IRecycleBinService
 {
-    /// <summary>将指定文件或文件夹（含全部内容）移入回收站。</summary>
-    /// <param name="path">文件或目录的完整路径。</param>
+    /// <summary>将指定文件移入回收站；本应用不支持直接从应用删除整个文件夹。</summary>
+    /// <param name="path">文件完整路径。</param>
     /// <returns>成功移入回收站返回 true；失败（不存在、被占用、权限不足或用户取消）返回 false。</returns>
     bool SendToRecycleBin(string path);
 }
@@ -33,27 +33,19 @@ public sealed class RecycleBinService : IRecycleBinService
 /// <summary>回收站操作辅助：把文件移入回收站。</summary>
 public static class RecycleBinHelper
 {
-    /// <summary>将指定文件或文件夹（含全部内容）移入回收站。</summary>
-    /// <param name="path">文件或目录的完整路径。</param>
+    /// <summary>将指定文件移入回收站；本应用不支持直接从应用删除整个文件夹。</summary>
+    /// <param name="path">文件完整路径。</param>
     /// <returns>成功移入回收站返回 true；失败（不存在、被占用、权限不足或用户取消）返回 false。</returns>
     public static bool SendToRecycleBin(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !(File.Exists(path) || Directory.Exists(path)))
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
             return false;
         }
 
         try
         {
-            if (File.Exists(path))
-            {
-                FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-            }
-            else
-            {
-                FileSystem.DeleteDirectory(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-            }
-
+            FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
             return true;
         }
         catch (Exception ex) when (ex is OperationCanceledException

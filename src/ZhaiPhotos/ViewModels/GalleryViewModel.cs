@@ -238,6 +238,9 @@ public sealed partial class GalleryViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>当前目录过滤的完整路径；null 表示未限定目录（全库视图）。</summary>
+    public string? DirectoryPath => _directoryPath;
+
     /// <summary>当前生效的筛选条件（不含分页），供列表查询与页头统计共用，避免两处条件漂移。</summary>
     private MediaQuery CurrentQuery => new()
     {

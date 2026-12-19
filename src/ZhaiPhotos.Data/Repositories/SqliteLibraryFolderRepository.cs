@@ -1,6 +1,6 @@
 /**
  * 媒体库扫描源的 SQLite 仓储实现。
- * 职责：实现扫描源的增删改查与扫描时间更新。
+ * 职责：实现扫描源的增删改查、展示名称与扫描时间更新。
  * 复用约定：路径统一规范化后入库，保证唯一键与前缀比对结果一致；全部查询参数化。
  * 关键约束：AddAsync 对已存在路径返回既有记录而非抛异常，避免重复添加导致索引任务重复执行；
  *          移除扫描源时不级联删除其下媒体条目，该职责留给上层调用方在事务内显式处理。
@@ -138,6 +138,23 @@ public sealed class SqliteLibraryFolderRepository : ILibraryFolderRepository
         using var command = connection.CreateCommand();
         command.CommandText = "UPDATE library_folders SET last_scan_utc = @last_scan_utc WHERE id = @id;";
         command.Parameters.AddWithValue("@last_scan_utc", FormatUtc(scannedUtc));
+        command.Parameters.AddWithValue("@id", id);
+
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task UpdateDisplayNameAsync(
+        long id,
+        string displayName,
+        CancellationToken cancellationToken = default)
+    {
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE library_folders SET display_name = @display_name WHERE id = @id;";
+        command.Parameters.AddWithValue("@display_name", displayName);
         command.Parameters.AddWithValue("@id", id);
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

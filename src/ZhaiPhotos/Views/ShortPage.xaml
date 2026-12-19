@@ -173,9 +173,10 @@
             菜单项上的 DEL 加速器保障「菜单打开（焦点在菜单项）时按 DEL 也能删除」，
             与宿主加速器靠 Handled 互斥，不会双重执行。
             Tapped 必须就地标记已处理：按钮不吞 Tapped，不拦截会冒泡到舞台而顺带触发暂停。
+            沉浸态画面顶到窗口上沿，顶部 48px 属标题栏且右端为系统按钮区，故下移至 60 避开。
         -->
         <Button
-            Margin="0,12,12,0"
+            Margin="0,60,12,0"
             HorizontalAlignment="Right"
             VerticalAlignment="Top"
             AutomationProperties.Name="更多"

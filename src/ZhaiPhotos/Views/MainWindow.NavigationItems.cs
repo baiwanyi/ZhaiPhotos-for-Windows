@@ -1,7 +1,7 @@
 /**
  * 主窗口代码后置——导航项列表与扫描源操作（partial）。
  * 职责：左栏「图库 / 分类 / 收藏夹」动态子项的重建与选中恢复、扫描源右键菜单
- *      （创建 / 重命名 / 放映 / 资源管理器 / 移除 / 删除）、Ctrl+I 添加媒体文件夹、
+ *      （创建 / 备注名 / 短片 / 放映 / 资源管理器 / 移除）、Ctrl+I 添加媒体文件夹、
  *      扫描源目录可用性刷新（窗口激活时复查，失效项灰显禁用并换错误徽章），
  *      以及扫描源下子目录树的后台枚举与补挂（折叠状态下先行填充，展开即见下级目录）。
  * 复用约定：目录存在性判定统一经 ApplyFolderAvailability 应用到子项，重建与刷新两条路径共用；
@@ -26,6 +26,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 using Windows.System;
+using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.Core.Utilities;
 using ZhaiPhotos.ViewModels;
 using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
@@ -62,6 +63,9 @@ public sealed partial class MainWindow
     /// <summary>幻灯片菜单项字形，与图库页工具栏按钮同源（SlideShowGlyph）。</summary>
     private const string SlideShowGlyph = "\uE786";
 
+    /// <summary>短片播放菜单项字形（Video），与左栏「片段」导航项同源。</summary>
+    private const string ShortClipGlyph = "\uE714";
+
     /// <summary>空心文件夹字形：Segoe Fluent Icons 的 E8B7 是实心 FolderFill，ED25 在两代字体下均为空心斜开盖文件夹，左栏子项与图库页头共用。</summary>
     private const string FolderGlyph = "\uED25";
 
@@ -77,7 +81,7 @@ public sealed partial class MainWindow
     /// <summary>图库子目录树的构建代次：每次重建扫描源项自增，晚到的旧结果据此整体丢弃。</summary>
     private int _subFolderBuildGeneration;
 
-    /// <summary>创建文件夹子项的右键菜单：创建 / 重命名 / 放映 / 打开 + 移除 / 删除。</summary>
+    /// <summary>创建文件夹子项的右键菜单：创建 / 备注名 / 短片 / 放映 / 打开 + 移除。</summary>
     /// <param name="folder">菜单操作的目标扫描源。</param>
     /// <returns>独立构建的菜单实例；可重复弹出的菜单必须每次新建，共享实例会抛异常。</returns>
     private MenuFlyout CreateFolderContextMenu(LibraryFolderRow folder)
@@ -87,26 +91,26 @@ public sealed partial class MainWindow
         menu.Items.Add(CreateFolderMenuItem(
             "创建文件夹", new FontIcon { Glyph = "\uE8F4" }, folder, OnCreateSubFolderClick));
         menu.Items.Add(CreateFolderMenuItem(
-            "重命名", new SymbolIcon(Symbol.Rename), folder, OnRenameFolderClick));
+            "备注名", new SymbolIcon(Symbol.Edit), folder, OnSetFolderRemarkClick));
+        menu.Items.Add(CreateFolderMenuItem(
+            "播放片段", new FontIcon { Glyph = ShortClipGlyph }, folder, OnPlayShortClipFolderClick));
         menu.Items.Add(CreateFolderMenuItem(
             "开始幻灯片放映", new FontIcon { Glyph = SlideShowGlyph }, folder, OnSlideShowFolderClick));
         menu.Items.Add(CreateFolderMenuItem(
             "在文件资源管理器中打开", new SymbolIcon(Symbol.OpenLocal), folder, OnOpenFolderInExplorerClick,
             OpenInExplorerItemName));
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(CreateFolderMenuItem(
-            "从图库中移除文件夹", new FontIcon { Glyph = "\uECC9" }, folder, OnRemoveMediaFolderClick));
 
-        // 删除项：前景取统一的删除色（浅色 #C42B1C / 深色 #FF99A4，随主题从 ThemeDictionaries 取键），
+        // 移除项使用统一的删除色（浅色 #C42B1C / 深色 #FF99A4，随主题从 ThemeDictionaries 取键），
         // 并通过项级主题键覆盖 hover/pressed 保持红色（与图库图片菜单一致），不重写 ControlTemplate（避免触发旋转忙碌光标）。
         var deleteBrush = (SolidColorBrush)((ResourceDictionary)Application.Current.Resources.ThemeDictionaries[
             (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark ? "Dark" : "Default"])["ZhaiPhotosDeleteForeground"];
-        var deleteItem = CreateFolderMenuItem(
-            "删除文件夹", new SymbolIcon(Symbol.Delete), folder, OnDeleteFolderClick);
-        deleteItem.Foreground = deleteBrush;
-        deleteItem.Resources["MenuFlyoutItemForegroundPointerOver"] = deleteBrush;
-        deleteItem.Resources["MenuFlyoutItemForegroundPressed"] = deleteBrush;
-        menu.Items.Add(deleteItem);
+        var removeItem = CreateFolderMenuItem(
+            "从图库中移除文件夹", new FontIcon { Glyph = "\uECC9" }, folder, OnRemoveMediaFolderClick);
+        removeItem.Foreground = deleteBrush;
+        removeItem.Resources["MenuFlyoutItemForegroundPointerOver"] = deleteBrush;
+        removeItem.Resources["MenuFlyoutItemForegroundPressed"] = deleteBrush;
+        menu.Items.Add(removeItem);
 
         return menu;
     }
@@ -151,20 +155,51 @@ public sealed partial class MainWindow
         }
     }
 
-    /// <summary>右键菜单「重命名」：输入新名后磁盘改名并迁移图库索引。</summary>
-    private async void OnRenameFolderClick(object sender, RoutedEventArgs e)
+    /// <summary>右键菜单「备注名」：仅修改列表显示名，不改动磁盘目录名。</summary>
+    private async void OnSetFolderRemarkClick(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuFlyoutItem { Tag: LibraryFolderRow row })
         {
             return;
         }
 
-        var name = await ShowFolderNameDialogAsync("重命名", "新名称", row.DisplayName);
+        var name = await ShowFolderNameDialogAsync("备注名", "显示名称", row.DisplayName);
 
         if (name is not null)
         {
-            await _settings.RenameFolderCommand.ExecuteAsync((row, name));
+            await _settings.SetFolderDisplayNameCommand.ExecuteAsync((row, name));
         }
+    }
+
+    /// <summary>右键菜单「播放片段」：切到该目录的图库视图，并以当前列表在页内播放。</summary>
+    private async void OnPlayShortClipFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuFlyoutItem { Tag: LibraryFolderRow row })
+        {
+            return;
+        }
+
+        if (!Directory.Exists(row.Path))
+        {
+            await ShowInfoDialogAsync($"文件夹不存在或不可访问：\n\n{row.Path}");
+            return;
+        }
+
+        await SelectMediaFolderAsync(row.Folder.Id);
+
+        var items = _gallery.Items
+            .Where(vm => !vm.IsLocalMissing && vm.Item.Kind == MediaKind.Video)
+            .Select(vm => vm.Item)
+            .ToList();
+
+        if (items.Count == 0)
+        {
+            await ShowInfoDialogAsync("该文件夹暂无可播放的视频。");
+            return;
+        }
+
+        var shortPage = PrepareGalleryShortClip(items);
+        GetGalleryPage().AttachShortClip(shortPage);
     }
 
     /// <summary>右键菜单「开始幻灯片放映」：切到该文件夹并从第一项开始放映。</summary>
@@ -199,48 +234,6 @@ public sealed partial class MainWindow
         {
             UseShellExecute = true
         });
-    }
-
-    /// <summary>右键菜单「删除文件夹」：二次确认后整个文件夹移入回收站，并清理图库索引。</summary>
-    private async void OnDeleteFolderClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not MenuFlyoutItem { Tag: LibraryFolderRow row })
-        {
-            return;
-        }
-
-        var dialog = new ContentDialog
-        {
-            Title = "删除文件夹",
-            Content = $"将从图库移除该文件夹，并把整个文件夹（含全部文件）移入系统回收站。\n\n{row.Path}",
-            PrimaryButtonText = "删除",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = RootGrid.XamlRoot
-        };
-
-        ContentDialogResult confirm;
-
-        try
-        {
-            confirm = await dialog.ShowAsync();
-        }
-        catch (OperationCanceledException)
-        {
-            // 应用退出/XamlRoot 拆除时对话框会被取消，属预期行为。
-            return;
-        }
-
-        if (confirm != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        await _settings.DeleteFolderCommand.ExecuteAsync(row);
-
-        // 若正浏览该文件夹，子项重建会回落图库根并经导航事件清空过滤；
-        // 浏览图库根或其他视图时不会触发导航，此处统一刷新兜底（重复刷新无害）。
-        await _gallery.ReloadCommand.ExecuteAsync(null);
     }
 
     /// <summary>弹出文件夹名称输入对话框；返回 null 表示取消，否则为通过校验的名称。</summary>

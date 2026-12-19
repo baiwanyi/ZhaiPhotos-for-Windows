@@ -2,7 +2,9 @@
  * 主窗口代码后置——导航（partial）。
  * 职责：NavigationView 分组展开交互（点行只导航、点箭头才折叠）、导航项选中分派
  *      （根目标 / 媒体文件夹 / 子目录 / 分类 / 收藏分组）、页面装载、搜索输入下发、
- *      设置页跳转，以及扫描源目录失效时的导航守卫与回落。
+ *      设置页跳转，以及扫描源目录失效时的导航守卫与回落；片段沉浸态由本文件统一切换：
+ *      内容区上移覆盖标题栏行，隐藏搜索与设置，品牌区与左栏保留；左栏折叠由工具条按钮
+ *      切换 IsPaneOpen，品牌层宽度随折叠状态联动。
  * 复用约定：页面实例与视图模型均由依赖注入提供；过滤条件一律委托 GalleryViewModel 的
  *          Apply* 方法，本文件不写查询；扫描源与子目录共用 ShowMediaFolderAsync 一条装载链路，
  *          目录存在性判定与左栏子项灰显共用同一口径。
@@ -18,6 +20,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using ZhaiPhotos.Core.Models;
 using ZhaiPhotos.ViewModels;
 
 namespace ZhaiPhotos.Views;
@@ -29,6 +32,12 @@ public sealed partial class MainWindow
     private const double GalleryChevronHitWidth = 44;
 
     private NavigationTarget _currentTarget = NavigationTarget.AllPhotos;
+
+    /// <summary>左栏展开状态：工具条折叠按钮改写 NavigationView.IsPaneOpen 后由此同步品牌层布局。</summary>
+    private bool _isPaneOpen = true;
+
+    /// <summary>片段沉浸态：内容区上移覆盖标题栏行，隐藏搜索与设置，品牌区与左栏保留。</summary>
+    private bool _isShortClipImmersive;
 
     /// <summary>导航事件是否已可处理：首屏统一加载开始前为 false，避免构造期选中项触发重复加载。</summary>
     private bool _isNavigationReady;
@@ -107,6 +116,41 @@ public sealed partial class MainWindow
         NavigationViewItemCollapsedEventArgs args) =>
         TrackGalleryExpansion(args.CollapsedItemContainer, false);
 
+    /// <summary>工具条折叠按钮：点击即同步品牌区文字与宽度，与左栏标题同步隐藏，不等折叠动画结束。</summary>
+    private void OnPaneToggleClick(object sender, RoutedEventArgs e)
+    {
+        _isPaneOpen = !_isPaneOpen;
+        NotifyPaneLayoutChanged();
+        NavigationViewControl.IsPaneOpen = _isPaneOpen;
+    }
+
+    /// <summary>左栏展开完成：同步非按钮触发的展开状态并重注册标题栏 Passthrough。</summary>
+    private void OnPaneOpened(NavigationView sender, object args)
+    {
+        _isPaneOpen = true;
+        NotifyPaneLayoutChanged();
+    }
+
+    /// <summary>左栏折叠完成：同步非按钮触发的折叠状态并重注册标题栏 Passthrough。</summary>
+    private void OnPaneClosed(NavigationView sender, object args)
+    {
+        _isPaneOpen = false;
+        NotifyPaneLayoutChanged();
+    }
+
+    /// <summary>左栏折叠态变化时统一刷新品牌绑定属性与标题栏命中区域。</summary>
+    private void NotifyPaneLayoutChanged()
+    {
+        OnPropertyChanged(nameof(IsNavigationCollapsed));
+        OnPropertyChanged(nameof(BrandTextVisibility));
+        OnPropertyChanged(nameof(BrandLayerWidth));
+        OnPropertyChanged(nameof(PaneTopSpacing));
+        OnPropertyChanged(nameof(PaneToggleMargin));
+        OnPropertyChanged(nameof(PaneToggleText));
+
+        DispatcherQueue.TryEnqueue(() => UpdateTitleBarPassthrough());
+    }
+
     /// <summary>
     /// 图库子项列表空白处的右键：弹出图库行的「添加文件夹」菜单。
     /// 命中具体导航项时不接管——图库行自身有 ContextFlyout，扫描源 / 子目录项有各自的右键菜单。
@@ -183,6 +227,12 @@ public sealed partial class MainWindow
     /// <param name="args">调用参数，含被点击项的容器。</param>
     private void OnNavigationItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
+        // 从图库页内片段播放点左栏导航：先卸载内嵌播放器，避免 ShortPage 同时挂在两处。
+        if (_galleryPage is not null)
+        {
+            ExitGalleryShortClip();
+        }
+
         if (!ReferenceEquals(args.InvokedItemContainer, GalleryNavItem) || _isGalleryChevronClick)
         {
             return;
@@ -304,6 +354,62 @@ public sealed partial class MainWindow
                 _ = GetSettingsPage().InitializeAsync();
                 break;
         }
+    }
+
+    /// <summary>准备图库页内片段播放：把当前列表的视频注入短片页，返回待挂载的页面。</summary>
+    /// <param name="items">当前图库列表中的视频条目。</param>
+    internal ShortPage PrepareGalleryShortClip(IReadOnlyList<MediaItem> items)
+    {
+        ExitGalleryShortClip();
+
+        var shortPage = GetShortPage();
+        shortPage.ViewModel.ApplySettings(_shell.Settings);
+        shortPage.ViewModel.SetInjectedPlaylist(items);
+        ApplyShortClipImmersive(true);
+        return shortPage;
+    }
+
+    /// <summary>退出图库页内片段播放：卸载播放器、清除注入候选并恢复常态外壳。</summary>
+    internal void ExitGalleryShortClip()
+    {
+        ApplyShortClipImmersive(false);
+
+        if (_galleryPage is null)
+        {
+            return;
+        }
+
+        _galleryPage.DetachShortClip();
+
+        if (_shortPage is not null)
+        {
+            _shortPage.ViewModel.ClearInjectedPlaylist();
+        }
+    }
+
+    /// <summary>
+    /// 切换片段沉浸外壳：折叠右栏工具条行并去掉内容卡片圆角与描边，画面顶到窗口上沿。
+    /// 左栏品牌区与导航项、系统窗口按钮均不落在内容卡片内，故自然保留可见。
+    /// </summary>
+    /// <param name="enabled">true 为进入沉浸播放，false 为恢复常态。</param>
+    private void ApplyShortClipImmersive(bool enabled)
+    {
+        if (_isShortClipImmersive == enabled)
+        {
+            return;
+        }
+
+        _isShortClipImmersive = enabled;
+
+        // 工具条与页面内容分居两行：折叠工具条行即可让内容顶到窗口上沿，
+        // 卡片的上边距沿用常态的 -1 压住左栏分隔线，不再需要整体上移补偿标题栏。
+        ShellToolBarRow.Height = enabled ? new GridLength(0) : new GridLength(48);
+        ShellToolBar.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
+        ContentCard.CornerRadius = enabled ? new CornerRadius(0) : new CornerRadius(18, 0, 0, 18);
+
+        // 舞台为纯黑，系统按钮配色须随之切换；返回按钮落入标题栏行，放行区也要重算。
+        UpdateCaptionButtonColors();
+        SchedulePassthroughRefresh();
     }
 
     /// <summary>选中图库文件夹子项：切到图库页并按该文件夹过滤；可选从第一项开始幻灯片放映。</summary>
@@ -470,6 +576,10 @@ public sealed partial class MainWindow
         {
             PageHost.Content = page;
         }
+
+        // 片段导航页整幅画面铺满内容区，采用与图库页内播放相同的沉浸外壳。
+        // 图库页内播放不经过本方法（短片页挂在 GalleryPage 内部），两条路径互不干扰。
+        ApplyShortClipImmersive(page is ShortPage);
     }
 
     /// <summary>把当前导航目标对应的页面实例装载到内容宿主。</summary>

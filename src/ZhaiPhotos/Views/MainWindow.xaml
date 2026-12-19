@@ -1,15 +1,20 @@
 <!--
-    主窗口（M2）：标题栏 + 三栏布局外壳。
-    顶栏为自定义标题栏：中央搜索框与右侧设置按钮为交互控件，经 InputNonClientPointerSource
-    放行指针事件，其余区域作为系统拖拽区；最右侧 140px 预留给窗口控制按钮。
-    左侧 NavigationView 负责导航，中间承载各功能页面；「分类」「图库」为分组标题，
-    子项由扫描源与分类动态生成；「分类」标题带内联刷新按钮，「图库」标题经右键菜单提供添加文件夹。
+    主窗口（M2）：左侧边栏 + 右侧内容区两栏框架。
+    左侧边栏由 NavigationView 承担：顶部品牌区（logo + 宅片）为窗口级浮层，其下右缘为导航折叠按钮，
+    菜单项由 PaneCustomContent 的 96px 占位整体下移；下方为收藏夹 / 片段 / 分类 / 图库导航项。
+    右侧内容区由一张半透明卡片承载：顶部工具条为搜索栏与设置按钮，最右 140px 留给系统窗口按钮
+    （最小化 / 最大化 / 关闭，由 AppWindow 绘制于窗口右上），其下为页面内容宿主。
+
+    标题栏自绘行已取消：ExtendsContentIntoTitleBar 让内容铺满窗口，系统按钮浮于右上并占 Row0 48px，
+    工具条内搜索框与设置按钮经 InputNonClientPointerSource 放行指针事件，其余区域作为系统拖拽区。
     页面实例由依赖注入在窗口构造时创建，切换时改写内容区 ContentControl 的 Content，
     避免 Frame 导航在参数传递时视图模型尚未就绪导致 x:Bind 求值失败。
-    根布局最底层为全窗口渐变背景（基调 + 光晕双层），标题栏与导航栏均转透明以透出该层，
-    内容区则由一层半透明卡片承载页面。
-    视频播放是窗口级独立分支：PlayerRoot 覆盖标题栏行与内容行，播放时隐藏标题栏与导航栏，
+    根布局最底层为全窗口渐变背景（基调 + 光晕双层），导航栏与内容卡片均转透明以透出该层。
+
+    视频播放是窗口级独立分支：PlayerRoot 覆盖整个外壳，播放时隐藏导航栏，
     画面顶到窗口最上沿，顶栏由播放器页自绘并与系统窗口按钮同排。
+    片段播放则折叠工具条行并让内容卡片顶到窗口上沿，左栏品牌区与导航项保持可见；
+    图库页内播放与片段导航页共用同一短片页单例。
 -->
 <Window
     x:Class="ZhaiPhotos.Views.MainWindow"
@@ -31,6 +36,47 @@
           Background="Black">
         <Grid.Resources>
             <converters:BoolToVisibilityConverter x:Key="BoolToVisibility"/>
+
+            <!-- 外壳图标按钮：透明底 + 语义化悬停/按下画刷，供工具条的导航折叠与设置按钮共用。 -->
+            <Style x:Key="ShellIconButtonStyle" TargetType="Button">
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="BorderThickness" Value="0"/>
+                <Setter Property="CornerRadius" Value="4"/>
+                <Setter Property="Width" Value="36"/>
+                <Setter Property="Height" Value="36"/>
+                <Setter Property="Padding" Value="0"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="HoverBackdrop"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="{TemplateBinding CornerRadius}">
+                                <ContentPresenter
+                                    Margin="{TemplateBinding Padding}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal"/>
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="HoverBackdrop.Background"
+                                                        Value="{ThemeResource ZhaiPhotosButtonHoverBrush}"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="HoverBackdrop.Background"
+                                                        Value="{ThemeResource ZhaiPhotosButtonPressedBrush}"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
         </Grid.Resources>
 
         <Grid.RowDefinitions>
@@ -40,7 +86,7 @@
 
         <!--
             全窗口背景：基调线性渐变 + 光晕层双层叠加，铺在根布局最底层，
-            标题栏行与导航栏均转透明后由此透出。收进同一 Grid 容器统一参与播放态显隐；
+            导航栏与内容卡片均转透明后由此透出。收进同一 Grid 容器统一参与播放态显隐；
             光晕层 IsHitTestVisible=False 不拦截命中测试，浅色为径向光晕、深色为全透明
             （深色只用线性渐变表达光感）。两支画刷均 ThemeResource 引用随主题切换。
         -->
@@ -51,187 +97,39 @@
                        Fill="{ThemeResource ZhaiPhotosWallpaperGlow}"/>
         </Grid>
 
-        <!-- 自定义标题栏行：交互控件之外的区域均为系统拖拽区；背景透明，透出底层背景图 -->
-        <Grid x:Name="TitleBar"
-              Grid.Row="0"
-              Background="Transparent">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="140"/>
-            </Grid.ColumnDefinitions>
-
-            <!-- 用 Grid 而非水平 StackPanel：后者在垂直方向只给子元素各自所需高度，
-                 子元素的 VerticalAlignment 无处生效，24px 图片与约 16px 文字会顶部对齐而显得不齐。
-                 Grid 行高由最高子元素决定，两列均可真正垂直居中。 -->
-            <Grid
-                Grid.Column="0"
-                Margin="16,0,0,0"
-                VerticalAlignment="Center"
-                ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <!-- 品牌 logo：浅色模式用深色图、深色模式用浅色图，由代码后置按实际主题换源 -->
-                <Image x:Name="LogoImage"
-                       Width="24"
-                       Height="24"
-                       VerticalAlignment="Center"/>
-                <TextBlock
-                    Grid.Column="1"
-                    VerticalAlignment="Center"
-                    Style="{StaticResource BodyTextBlockStyle}"
-                    FontSize="15"
-                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                    Text="宅片"/>
-            </Grid>
-
-            <!--
-                搜索框：宽度随窗口缩放，但不超过 720px；最大化时约 720px。
-                三态均有边框与底色，色值按主题各写一份（见下方主题字典）：
-                静默最淡、悬停/聚焦加深，圆角 4。
-                覆盖原理：内部 TextBox（AutoSuggestBoxTextBoxStyle，包内 16034-16037 行）对这批键
-                均为 ThemeResource 引用，祖先级 Resources 覆盖可穿透生效（StaticResource 则不行）；
-                作用域限定在本 Grid，不影响页面其他输入框。
-            -->
-            <Grid
-                Grid.Column="1"
-                MaxWidth="720"
-                Margin="24,0,24,0">
-                <Grid.Resources>
-                    <ResourceDictionary>
-                        <ResourceDictionary.ThemeDictionaries>
-                            <!-- 浅色：边框用系统描边（静默 6% 黑、悬停/聚焦 16% 黑）；
-                                 底色取 25%/40% 白半透明，压渐变标题栏呈淡面。 -->
-                            <ResourceDictionary x:Key="Default">
-                                <StaticResource x:Key="TextControlBorderBrush"
-                                                ResourceKey="ControlStrokeColorDefaultBrush"/>
-                                <StaticResource x:Key="TextControlBorderBrushPointerOver"
-                                                ResourceKey="ControlStrokeColorSecondaryBrush"/>
-                                <StaticResource x:Key="TextControlBorderBrushFocused"
-                                                ResourceKey="ControlStrokeColorSecondaryBrush"/>
-                                <SolidColorBrush x:Key="TextControlBackground"
-                                                 Color="#40FFFFFF"/>
-                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver"
-                                                 Color="#66FFFFFF"/>
-                                <SolidColorBrush x:Key="TextControlBackgroundFocused"
-                                                 Color="#66FFFFFF"/>
-                            </ResourceDictionary>
-                            <!-- 深色：系统描边仅 7%~9% 白，在近黑的标题栏上不可见，
-                                 边框改用 10%/15% 浅灰；底色 20%/40% 灰半透明。
-                                 全部按主题写字面量——跨主题键若经 StaticResource 重定向
-                                 到非主题字典会被钉死启动主题，故键必须留在主题字典内。 -->
-                            <ResourceDictionary x:Key="Dark">
-                                <SolidColorBrush x:Key="TextControlBorderBrush"
-                                                 Color="#1ACCCCCC"/>
-                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver"
-                                                 Color="#26CCCCCC"/>
-                                <SolidColorBrush x:Key="TextControlBorderBrushFocused"
-                                                 Color="#26CCCCCC"/>
-                                <SolidColorBrush x:Key="TextControlBackground"
-                                                 Color="#33333333"/>
-                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver"
-                                                 Color="#66333333"/>
-                                <SolidColorBrush x:Key="TextControlBackgroundFocused"
-                                                 Color="#66333333"/>
-                            </ResourceDictionary>
-                        </ResourceDictionary.ThemeDictionaries>
-                    </ResourceDictionary>
-                </Grid.Resources>
-                <AutoSuggestBox
-                    x:Name="SearchBox"
-                    Height="32"
-                    HorizontalAlignment="Stretch"
-                    VerticalAlignment="Center"
-                    BorderThickness="1"
-                    CornerRadius="4"
-                    PlaceholderText="{x:Bind SearchPlaceholder, Mode=OneWay}"
-                    QuerySubmitted="OnSearchSubmitted"
-                    TextChanged="OnSearchTextChanged"/>
-            </Grid>
-
-            <StackPanel
-                Grid.Column="2"
-                Margin="0"
-                VerticalAlignment="Stretch"
-                Orientation="Horizontal"
-                Spacing="0">
-                <Button
-                    x:Name="SettingsButton"
-                    AutomationProperties.Name="设置"
-                    Width="36"
-                    Height="36"
-                    Margin="0,6,16,6"
-                    VerticalAlignment="Stretch"
-                    Click="OnSettingsClick"
-                    ToolTipService.ToolTip="设置">
-                    <Button.Style>
-                        <!-- 自定义模板：Border(Transparent) + ContentPresenter，悬停 / 按下态由
-                             VisualState 切换语义键 ZhaiPhotosButtonHoverBrush / ZhaiPhotosButtonPressedBrush
-                             （App.xaml 主题字典随主题定义）——与全应用按钮悬停色统一管理；
-                             默认模板下系统状态键资源覆盖实测无效，故以语义键 + 自定义模板替代。 -->
-                        <Style TargetType="Button">
-                            <Setter Property="Background"
-                                    Value="Transparent"/>
-                            <Setter Property="BorderThickness"
-                                    Value="0"/>
-                            <Setter Property="CornerRadius"
-                                    Value="4"/>
-                            <Setter Property="Padding"
-                                    Value="0"/>
-                            <Setter Property="Template">
-                                <Setter.Value>
-                                    <ControlTemplate TargetType="Button">
-                                        <Border x:Name="HoverBackdrop"
-                                                Background="{TemplateBinding Background}"
-                                                CornerRadius="{TemplateBinding CornerRadius}">
-                                            <ContentPresenter
-                                                Margin="{TemplateBinding Padding}"
-                                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
-                                            <VisualStateManager.VisualStateGroups>
-                                                <VisualStateGroup x:Name="CommonStates">
-                                                    <VisualState x:Name="Normal"/>
-                                                    <VisualState x:Name="PointerOver">
-                                                        <VisualState.Setters>
-                                                            <Setter Target="HoverBackdrop.Background"
-                                                                    Value="{ThemeResource ZhaiPhotosButtonHoverBrush}"/>
-                                                        </VisualState.Setters>
-                                                    </VisualState>
-                                                    <VisualState x:Name="Pressed">
-                                                        <VisualState.Setters>
-                                                            <Setter Target="HoverBackdrop.Background"
-                                                                    Value="{ThemeResource ZhaiPhotosButtonPressedBrush}"/>
-                                                        </VisualState.Setters>
-                                                    </VisualState>
-                                                </VisualStateGroup>
-                                            </VisualStateManager.VisualStateGroups>
-                                        </Border>
-                                    </ControlTemplate>
-                                </Setter.Value>
-                            </Setter>
-                        </Style>
-                    </Button.Style>
-                    <FontIcon FontSize="16"
-                              Glyph="&#xE713;"/>
-                </Button>
-            </StackPanel>
-        </Grid>
-
+        <!--
+            两栏外壳：NavigationView 占满整个窗口（含系统按钮所在的 48px 行）。
+            IsTitleBarAutoPaddingEnabled=False 关闭控件的标题栏自动留白，使品牌浮层与右栏工具条
+            都能从窗口最上沿起排，与系统按钮同处顶部 48px；左栏菜单由 PaneCustomContent 的
+            动态占位下推：展开态只需让出品牌行 48px，收起态按钮落到第二行才需要 96px。
+        -->
         <controls:NavigationView
             x:Name="NavigationViewControl"
-            Grid.Row="1"
+            Grid.Row="0"
+            Grid.RowSpan="2"
             Background="Transparent"
             IsBackButtonVisible="Collapsed"
+            IsPaneToggleButtonVisible="False"
             IsSettingsVisible="False"
+            IsTitleBarAutoPaddingEnabled="False"
+            OpenPaneLength="280"
             PaneDisplayMode="{Binding NavigationPaneMode}"
             Collapsed="OnNavigationItemCollapsed"
             Expanding="OnNavigationItemExpanding"
             ItemInvoked="OnNavigationItemInvoked"
+            PaneClosed="OnPaneClosed"
+            PaneOpened="OnPaneOpened"
             RightTapped="OnNavigationRightTapped"
             SelectionChanged="OnNavigationSelectionChanged">
+
+            <!--
+                左栏顶部占位：展开态仅让出品牌行 48px，菜单紧随品牌区；收起态按钮落到第二排，
+                占位增至 96px 让菜单排在按钮下方。占位透明且不接收命中测试。
+            -->
+            <controls:NavigationView.PaneCustomContent>
+                <Grid Height="{x:Bind PaneTopSpacing, Mode=OneWay}" IsHitTestVisible="False"/>
+            </controls:NavigationView.PaneCustomContent>
+
             <controls:NavigationView.MenuItems>
                 <!-- 收藏夹：子项为「未分组 + 各收藏分组」，由 FavoriteGroupViewModel 动态重建；
                      默认折叠，进入收藏内容（点本行导航到收藏夹）后才展开显示。 -->
@@ -283,41 +181,191 @@
                 </controls:NavigationViewItem>
             </controls:NavigationView.MenuItems>
 
-            <!-- 中间内容区 -->
-            <Grid>
-                <!--
-                    内容区卡片：半透明白底 + 左上角圆角 + 上/左描边，浮在背景图之上。
-                    底色 #CCFFFFFF 为 80% 不透明的磨砂白，背景图隐约透出。
+            <!--
+                右侧内容区卡片：半透明白底 + 左上角圆角 + 上/左描边，浮在背景图之上。
+                顶部工具条（搜索栏 + 设置）与内容宿主共用这张卡片，最右 140px 留给系统窗口按钮。
+                右与底贴齐应用窗口边缘，故这两边不设间距、不画描边、不带圆角；
+                左贴齐左栏（间距 0），上边取 -1 压住左栏与内容区之间的那道分隔线。
+                顺序：Margin / BorderThickness 为「左,上,右,下」，CornerRadius 为「左上,右上,右下,左下」。
+            -->
+            <Border x:Name="ContentCard"
+                    Margin="0,-1,0,0"
+                    Background="{ThemeResource ZhaiPhotosContentCardBackground}"
+                    CornerRadius="18,0,0,18">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <!-- 工具条行：与系统按钮同处顶部 48px；片段沉浸态折叠为 0 -->
+                        <RowDefinition x:Name="ShellToolBarRow" Height="48"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
 
-                    右与底贴齐应用窗口边缘，故这两边不设间距、不画描边、不带圆角；
-                    左贴齐左栏（间距 0），上边取 -1 压住左栏与内容区之间的那道分隔线，
-                    圆角与描边只保留左、上两边——贴边的两条边即便给了也会被裁掉。
-                    顺序：Margin / BorderThickness 为「左,上,右,下」，CornerRadius 为「左上,右上,右下,左下」。
-                -->
-                <Border x:Name="ContentCard"
-                        Margin="0,-1,0,0"
-                        Background="{ThemeResource ZhaiPhotosContentCardBackground}"
-                        BorderBrush="{ThemeResource ZhaiPhotosContentCardBorderBrush}"
-                        CornerRadius="12,0,0,0"
-                        BorderThickness="1,1,0,0">
-                    <Grid>
-                        <!-- 各功能页面，实例由依赖注入创建后交由此处承载 -->
-                        <ContentControl
-                            x:Name="PageHost"
-                            HorizontalAlignment="Stretch"
-                            VerticalAlignment="Stretch"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch"/>
+                    <!--
+                        外壳工具条：左侧搜索栏 + 右侧设置按钮，最右 140px 留给系统窗口按钮。
+                        导航折叠按钮位于左栏内容区右上，不占用此工具条；系统按钮绘制在 XAML 之上，
+                        该列不放交互控件。搜索框与设置按钮经 Passthrough 放行指针事件。
+                    -->
+                    <Grid x:Name="ShellToolBar" Grid.Row="0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="140"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!--
+                            搜索框：宽度随窗口缩放，但不超过 720px；最大化时约 720px。
+                            三态均有边框与底色，色值按主题各写一份（见下方主题字典）：
+                            静默最淡、悬停/聚焦加深，圆角 4。
+                            覆盖原理：内部 TextBox（AutoSuggestBoxTextBoxStyle，包内 16034-16037 行）对这批键
+                            均为 ThemeResource 引用，祖先级 Resources 覆盖可穿透生效（StaticResource 则不行）；
+                            作用域限定在本 Grid，不影响页面其他输入框。
+                        -->
+                        <Grid
+                            Grid.Column="0"
+                            MaxWidth="720"
+                            Margin="24,0,24,0">
+                            <Grid.Resources>
+                                <ResourceDictionary>
+                                    <ResourceDictionary.ThemeDictionaries>
+                                        <!-- 浅色：边框用系统描边（静默 6% 黑、悬停/聚焦 16% 黑）；
+                                             底色取 25%/40% 白半透明，压渐变标题栏呈淡面。 -->
+                                        <ResourceDictionary x:Key="Default">
+                                            <StaticResource x:Key="TextControlBorderBrush"
+                                                            ResourceKey="ControlStrokeColorDefaultBrush"/>
+                                            <StaticResource x:Key="TextControlBorderBrushPointerOver"
+                                                            ResourceKey="ControlStrokeColorSecondaryBrush"/>
+                                            <StaticResource x:Key="TextControlBorderBrushFocused"
+                                                            ResourceKey="ControlStrokeColorSecondaryBrush"/>
+                                            <SolidColorBrush x:Key="TextControlBackground"
+                                                             Color="#40FFFFFF"/>
+                                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver"
+                                                             Color="#66FFFFFF"/>
+                                            <SolidColorBrush x:Key="TextControlBackgroundFocused"
+                                                             Color="#66FFFFFF"/>
+                                        </ResourceDictionary>
+                                        <!-- 深色：系统描边仅 7%~9% 白，在近黑的标题栏上不可见，
+                                             边框改用 10%/15% 浅灰；底色 20%/40% 灰半透明。
+                                             全部按主题写字面量——跨主题键若经 StaticResource 重定向
+                                             到非主题字典会被钉死启动主题，故键必须留在主题字典内。 -->
+                                        <ResourceDictionary x:Key="Dark">
+                                            <SolidColorBrush x:Key="TextControlBorderBrush"
+                                                             Color="#1ACCCCCC"/>
+                                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver"
+                                                             Color="#26CCCCCC"/>
+                                            <SolidColorBrush x:Key="TextControlBorderBrushFocused"
+                                                             Color="#26CCCCCC"/>
+                                            <SolidColorBrush x:Key="TextControlBackground"
+                                                             Color="#33333333"/>
+                                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver"
+                                                             Color="#66333333"/>
+                                            <SolidColorBrush x:Key="TextControlBackgroundFocused"
+                                                             Color="#66333333"/>
+                                        </ResourceDictionary>
+                                    </ResourceDictionary.ThemeDictionaries>
+                                </ResourceDictionary>
+                            </Grid.Resources>
+                            <AutoSuggestBox
+                                x:Name="SearchBox"
+                                Height="32"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Center"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                PlaceholderText="{x:Bind SearchPlaceholder, Mode=OneWay}"
+                                QuerySubmitted="OnSearchSubmitted"
+                                TextChanged="OnSearchTextChanged"/>
+                        </Grid>
+
+                        <Button
+                            x:Name="SettingsButton"
+                            Grid.Column="1"
+                            AutomationProperties.Name="设置"
+                            Margin="0,6,16,6"
+                            VerticalAlignment="Center"
+                            Click="OnSettingsClick"
+                            Style="{StaticResource ShellIconButtonStyle}"
+                            ToolTipService.ToolTip="设置">
+                            <FontIcon FontSize="16"
+                                      Glyph="&#xE713;"/>
+                        </Button>
                     </Grid>
-                </Border>
-            </Grid>
+
+                    <!-- 各功能页面，实例由依赖注入创建后交由此处承载 -->
+                    <ContentControl
+                        x:Name="PageHost"
+                        Grid.Row="1"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch"
+                        HorizontalContentAlignment="Stretch"
+                        VerticalContentAlignment="Stretch"/>
+                </Grid>
+            </Border>
         </controls:NavigationView>
 
         <!--
-            播放态独立根：RowSpan=2 覆盖标题栏行与内容行，播放画面顶到窗口最上沿。
-            与 TitleBar / NavigationView 平级且声明在其后 → 同格叠放时位于上层；
-            播放态由代码后置把前两者切为 Collapsed，只留本层可见，退出时反向切回。
-            顶栏（返回 + 文件名）由 VideoPlayerPage 自绘，落在标题栏那 48px 内与系统按钮同排，
+            窗口顶部品牌浮层：贴在 RootGrid 顶部行（y=0..48）的左栏一侧，与搜索框、设置、系统按钮同排。
+            放在 NavigationView 之后声明，故同格叠放时位于其上层；IsHitTestVisible=False 不拦截导航命中。
+            展开态浮层宽度等于左栏宽，收起态收窄为 48px。logo 固定左边距 12px：窄条宽 48、图片宽 24，
+            12px 正是居中位置；展开态取同一数值，两态视觉左边距一致且切换时无位移。「宅片」随之取 44px
+            起点，保持与 logo 原有的 8px 间距。
+            logo 在浅色模式用深色图、深色模式用浅色图，由代码后置按实际主题换源。
+        -->
+        <Grid
+            x:Name="BrandLayer"
+            Grid.Row="0"
+            Width="{x:Bind BrandLayerWidth, Mode=OneWay}"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Stretch"
+            IsHitTestVisible="False">
+            <Image x:Name="LogoImage"
+                   Width="24"
+                   Height="24"
+                   Margin="12,0,0,0"
+                   HorizontalAlignment="Left"
+                   VerticalAlignment="Center"/>
+            <TextBlock
+                Margin="48,0,0,0"
+                VerticalAlignment="Center"
+                HorizontalAlignment="Left"
+                Visibility="{x:Bind BrandTextVisibility, Mode=OneWay}"
+                Style="{StaticResource BodyTextBlockStyle}"
+                FontSize="15"
+                Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                Text="宅片"/>
+        </Grid>
+
+        <!--
+            左栏折叠按钮层：跨标题栏行与内容行顶部共 96px，与 PaneCustomContent 占位等高。
+            展开态按钮落在上排 48px，与品牌左右同行；收起态窄条无法并排，按钮落到下排 48px
+            与品牌上下排列。按钮始终只显示 E700 图标，状态文案仅用于 ToolTip 与无障碍名称；
+            位置由 PaneToggleMargin 切换，宽度随左栏状态变化。
+        -->
+        <Grid
+            x:Name="PaneToggleLayer"
+            Grid.Row="0"
+            Grid.RowSpan="2"
+            Width="{x:Bind BrandLayerWidth, Mode=OneWay}"
+            Height="96"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Top">
+            <Button
+                x:Name="PaneToggleButton"
+                AutomationProperties.Name="{x:Bind PaneToggleText, Mode=OneWay}"
+                Margin="{x:Bind PaneToggleMargin, Mode=OneWay}"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Click="OnPaneToggleClick"
+                Style="{StaticResource ShellIconButtonStyle}"
+                ToolTipService.ToolTip="{x:Bind PaneToggleText, Mode=OneWay}">
+                <FontIcon FontSize="16"
+                          Glyph="&#xE700;"/>
+            </Button>
+        </Grid>
+
+        <!--
+            播放态独立根：覆盖整个外壳（含标题栏行与内容行），播放画面顶到窗口最上沿。
+            与 NavigationView 平级且声明在其后 → 同格叠放时位于上层；
+            播放态由代码后置把 NavigationView 切为 Collapsed，只留本层可见，退出时反向切回。
+            顶栏（返回 + 文件名）由 VideoPlayerPage 自绘，落在窗口顶部那 48px 内与系统按钮同排，
             故顶栏内的返回按钮必须经 UpdateTitleBarPassthrough 注册为 Passthrough——
             系统标题栏区域的输入默认被非客户区吞掉，不放行就收不到点击。
             底色纯黑且不随主题（ZhaiPhotosPlayerCardBackground 定义在主题字典之外）。

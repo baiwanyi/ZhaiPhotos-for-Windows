@@ -365,7 +365,7 @@ public sealed partial class MainWindow
 
     /// <summary>在「常态外壳」与「播放态独立根」之间切换，两者结构互不影响。</summary>
     /// <remarks>
-    /// 播放态隐藏标题栏行与导航栏，只显示 PlayerRoot（覆盖标题栏行与内容行），
+    /// 播放态隐藏整个 NavigationView 外壳（含左栏品牌区与右栏工具条），只显示 PlayerRoot，
     /// 画面顶到窗口最上沿，顶栏由播放器页自绘并与系统窗口按钮同排；常态反向切回。
     /// 内容卡片的外观属性全程不被改写，故无需在运行期覆盖与还原。
     /// </remarks>
@@ -373,7 +373,6 @@ public sealed partial class MainWindow
     {
         var isVideo = IsViewerVisible;
 
-        TitleBar.Visibility = isVideo ? Visibility.Collapsed : Visibility.Visible;
         NavigationViewControl.Visibility = isVideo ? Visibility.Collapsed : Visibility.Visible;
         PlayerRoot.Visibility = isVideo ? Visibility.Visible : Visibility.Collapsed;
 

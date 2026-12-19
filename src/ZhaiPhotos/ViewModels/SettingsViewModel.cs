@@ -4,7 +4,7 @@
  *      并收口局域网共享的启停与退出时的即时关闭。
  * 复用约定：设置变更先写入 ISettingsService 持久化，再通知外壳应用；
  *          扫描源只保存路径，媒体索引由浏览文件夹时的懒索引按浏览窗口触发，不在此执行扫描；
- *          移除/重命名扫描源时清理旧路径下的索引条目与缩略图缓存。
+ *          移除扫描源时清理旧路径下的索引条目与缩略图缓存；备注名只更新展示名称，不触碰路径与索引。
  * 关键约束：移除扫描源时收藏按内容指纹独立存在、其缩略图缓存必须保留（收藏视图以缺失状态展示）；
  *          路径来自用户选择，入库前必须经 PathGuard 规范化，保证与索引时的前缀一致。
  */
@@ -624,94 +624,28 @@ public sealed partial class SettingsViewModel : ObservableObject
         }
     }
 
-    /// <summary>重命名扫描源：磁盘目录改名后清理旧路径索引记录；新路径由浏览文件夹时按需懒索引。</summary>
-    /// <param name="args">目标扫描源与新目录名。</param>
+    /// <summary>设置扫描源备注名：只更新列表显示名，不改动磁盘目录与索引。</summary>
+    /// <param name="args">目标扫描源与新的显示名称。</param>
     [RelayCommand]
-    public async Task RenameFolderAsync((LibraryFolderRow? Row, string? Name) args)
+    public async Task SetFolderDisplayNameAsync((LibraryFolderRow? Row, string? Name) args)
     {
-        var (row, newName) = args;
+        var (row, name) = args;
 
-        if (row is null || string.IsNullOrWhiteSpace(newName))
+        if (row is null || string.IsNullOrWhiteSpace(name))
         {
             return;
         }
 
-        var rawNewPath = Path.Combine(
-            Path.GetDirectoryName(row.Path) ?? string.Empty,
-            newName.Trim());
+        var displayName = name.Trim();
 
-        // 入库前必须规范化，与 AddFolderAsync 保持同一口径：库里的路径都是规范化后的形态，
-        // 直接用拼接结果入库会让索引的前缀比对失配，留下无法对账的僵尸记录。
-        string newPath;
-
-        try
-        {
-            newPath = PathGuard.NormalizeDirectory(rawNewPath);
-        }
-        catch (ArgumentException ex)
-        {
-            StatusText = $"路径无效：{ex.Message}";
-            return;
-        }
-
-        if (string.Equals(newPath, row.Path, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(displayName, row.DisplayName, StringComparison.Ordinal))
         {
             return;
         }
 
-        try
-        {
-            await Task.Run(() => Directory.Move(row.Path, rawNewPath));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            StatusText = $"重命名失败：{ex.Message}";
-            return;
-        }
-
-        // 旧路径下的索引条目整体失效：删除后按新路径入库重建，扫描自带对账保证一致。
-        var stalePaths = await _mediaItems.GetPathsUnderDirectoryAsync(row.Path);
-
-        if (stalePaths.Count > 0)
-        {
-            var stalePairs = await _mediaItems.GetIdPathHashesByPathsAsync(stalePaths);
-            await _mediaItems.DeleteByPathsAsync(stalePaths);
-            await InvalidateThumbnailsAsync(stalePaths, stalePairs);
-        }
-
-        await _libraryFolders.RemoveAsync(row.Folder.Id);
-        await _libraryFolders.AddAsync(newPath);
+        await _libraryFolders.UpdateDisplayNameAsync(row.Folder.Id, displayName);
         await LoadAsync();
-
-        var renamed = Folders.FirstOrDefault(
-            f => string.Equals(f.Path, newPath, StringComparison.OrdinalIgnoreCase));
-
-        if (renamed is not null)
-        {
-            StatusText = $"已重命名：{renamed.DisplayName}（浏览时按需索引）";
-        }
-    }
-
-    /// <summary>删除扫描源文件夹：整个文件夹移入系统回收站，并清理图库索引与扫描源记录。</summary>
-    /// <param name="row">目标扫描源。</param>
-    [RelayCommand]
-    public async Task DeleteFolderAsync(LibraryFolderRow? row)
-    {
-        if (row is null)
-        {
-            return;
-        }
-
-        var removed = await Task.Run(() => RecycleBinHelper.SendToRecycleBin(row.Path));
-
-        if (!removed)
-        {
-            StatusText = "删除失败：文件夹可能正被占用，请关闭相关程序后重试。";
-            return;
-        }
-
-        var staleCount = await RemoveFolderAsync(row);
-        StatusText = $"已删除文件夹（移入回收站），并清理 {staleCount} 条索引。";
+        StatusText = $"已更新显示名称：{displayName}";
     }
 
     /// <summary>移除扫描源并清理其下的索引条目；返回清理的索引条目数。</summary>

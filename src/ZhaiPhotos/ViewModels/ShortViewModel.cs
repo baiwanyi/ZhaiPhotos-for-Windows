@@ -2,7 +2,7 @@
  * 短片页视图模型。
  * 职责：维护随机视频播放列表、按规则裁出片段并驱动播放，无音轨视频配背景音乐；
  *      顺带产出底部进度条所需的播放进度（0–1）、当前条目的收藏状态与回收站删除。
- * 复用约定：视频候选经 IMediaItemRepository.QueryAsync 一次取回（按类型 + 随机种子）；
+ * 复用约定：视频候选经 IMediaItemRepository.QueryAsync 一次取回（按类型 + 随机种子，可限定目录或收藏范围）；
  *          片段区间由 ClipRangePlanner 裁决，解码源统一走 IVideoPlaybackItemFactory（与播放器页共用策略）；
  *          片段结束用 DispatcherQueueTimer 轮询判定，不订阅 PositionChanged——后者会与用户输入打架。
  * 关键约束：本类 await 一律不带 ConfigureAwait(false)——MediaPlayer 的 Source/Play 必须在 UI 线程调用，
@@ -205,7 +205,9 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         if (_playlist.Count == 0)
         {
             HasError = true;
-            StatusText = "图库中还没有视频，先在设置里添加扫描源并完成索引。";
+            StatusText = HasInjectedPlaylist
+                ? "当前列表中没有可播放的视频。"
+                : "图库中还没有视频，先在设置里添加扫描源并完成索引。";
             return;
         }
 
@@ -215,6 +217,26 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
         }
 
         await PlayCurrentAsync(cancellationToken);
+    }
+
+    /// <summary>是否已由外壳注入播放列表；注入时不走仓储查询，退出时由外壳清除。</summary>
+    public bool HasInjectedPlaylist { get; private set; }
+
+    /// <summary>外壳注入当前列表的视频作为候选池：列表已按目录/收藏过滤，无需再查询仓储。</summary>
+    /// <param name="items">当前列表的视频条目。</param>
+    public void SetInjectedPlaylist(IReadOnlyList<MediaItem> items)
+    {
+        _playlist = [.. items.Where(item => item.Kind == MediaKind.Video)];
+        _playlistIndex = -1;
+        HasInjectedPlaylist = true;
+    }
+
+    /// <summary>清除注入的候选池，恢复片段导航页按全库查询。</summary>
+    public void ClearInjectedPlaylist()
+    {
+        HasInjectedPlaylist = false;
+        _playlist = [];
+        _playlistIndex = -1;
     }
 
     /// <summary>接收外壳推送的设置快照：片段区间档位即时生效（下次装载视频按新档位取区间）。</summary>
@@ -466,6 +488,12 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        // 页面卸载会释放播放器，候选池必须一并丢弃：下次进入若沿用旧列表，
+        // 会跳过按当前目录重新查询而继续播放上一次的范围。
+        _playlist = [];
+        _playlistIndex = -1;
+        HasInjectedPlaylist = false;
+
         _progressTimer.Stop();
 
         StopMusic();
@@ -502,8 +530,15 @@ public sealed partial class ShortViewModel : ObservableObject, IDisposable
             return;
         }
 
-        // 随机排序由固定种子生成，换种子即换一轮顺序；
-        // 视频规模远小于图片，一次取回即可，无需游标分页。
+        // 外壳注入的候选池已按当前视图过滤，且可能含尚未入库的条目，不再查询仓储。
+        if (HasInjectedPlaylist)
+        {
+            ShufflePlaylist();
+            return;
+        }
+
+        // 片段导航页固定播放全部索引视频；目录/收藏/分类的隔离由图库页内播放承担。
+        // 随机排序由固定种子生成，换种子即换一轮顺序；视频规模远小于图片，一次取回即可。
         var query = new MediaQuery
         {
             Kind = MediaKind.Video,

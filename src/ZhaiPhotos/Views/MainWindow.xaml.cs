@@ -1,5 +1,5 @@
 /**
- * 主窗口代码后置（主文件）：自定义标题栏 + 三栏布局外壳。
+ * 主窗口代码后置（主文件）：左侧边栏 + 右侧内容区两栏外壳。
  * 职责：持有页面实例与视图模型、建立各子系统的事件订阅与窗口级装配、启动时初始化外壳与图库、
  *      退出时收口局域网共享，并暴露绑定属性；分支职责见各 partial——导航交互与跳转（.Navigation.cs）、
  *      导航项列表与扫描源操作（.NavigationItems.cs）、查看器与播放态（.Viewer.cs）、
@@ -220,12 +220,41 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
             _isViewerVisible = value;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(IsNavigationCollapsed));
+            OnPropertyChanged(nameof(BrandTextVisibility));
+            OnPropertyChanged(nameof(BrandLayerWidth));
+            OnPropertyChanged(nameof(PaneTopSpacing));
+            OnPropertyChanged(nameof(PaneToggleMargin));
+            OnPropertyChanged(nameof(PaneToggleText));
         }
     }
 
     /// <summary>导航栏显示模式；查看图片时收起，以获得最大的图像显示区域。</summary>
     public NavigationViewPaneDisplayMode NavigationPaneMode =>
         IsViewerVisible ? NavigationViewPaneDisplayMode.LeftMinimal : NavigationViewPaneDisplayMode.Left;
+
+    /// <summary>导航是否收起；播放态或用户折叠左栏时为 true，品牌区据此隐藏文字并收窄浮层。</summary>
+    public bool IsNavigationCollapsed => IsViewerVisible || !_isPaneOpen;
+
+    /// <summary>「宅片」文字可见性：导航收起成窄条时隐藏，展开时显示；点击折叠即同步，不等折叠动画结束。</summary>
+    public Visibility BrandTextVisibility =>
+        IsNavigationCollapsed ? Visibility.Collapsed : Visibility.Visible;
+
+    /// <summary>顶部品牌浮层宽度：展开时覆盖整个左栏，收起时收缩为窄条，与导航实际宽度一致。</summary>
+    public double BrandLayerWidth => IsNavigationCollapsed ? 48 : 280;
+
+    /// <summary>左栏菜单顶部占位：展开态只让出品牌行，收起态按钮落到第二行则需再让出按钮行。</summary>
+    public double PaneTopSpacing => IsNavigationCollapsed ? 96 : 48;
+
+    /// <summary>
+    /// 左栏折叠按钮位置：展开态落在上排 48px 与品牌同行，收起态落在下排 48px 与品牌上下排列；
+    /// 两态右边距均为 6px，与左栏右缘保持统一间距。
+    /// </summary>
+    public Thickness PaneToggleMargin =>
+        IsNavigationCollapsed ? new Thickness(0, 54, 6, 6) : new Thickness(0, 6, 6, 54);
+
+    /// <summary>折叠按钮 ToolTip 与无障碍名称：展开态提示收起侧边栏，收起态提示展开侧边栏。</summary>
+    public string PaneToggleText => IsNavigationCollapsed ? "展开侧边栏" : "收起侧边栏";
 
     private async Task InitializeAsync()
     {

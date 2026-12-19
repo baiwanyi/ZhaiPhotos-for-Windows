@@ -1,7 +1,8 @@
 /**
  * Short 页代码后置（短视频视图）。
  * 职责：创建 MediaPlayer 并交给 ViewModel，把单击与键盘输入转换为播放控制，
- *      驱动底部进度条的补间动画，并在离开页面时释放播放器与背景音乐资源。
+ *      驱动底部进度条的补间动画，并在离开页面时释放播放器与背景音乐资源；
+ *      外壳指定目录播放时可就地请求按新范围重新载入候选。
  * 复用约定：播放器由本页面惰性创建后注入 ViewModel，ViewModel 不负责创建 UI 相关对象。
  * 关键约束：必须在 Unloaded 时释放播放器，否则解码器不会回收，反复进出会导致内存持续增长；
  *          覆盖层按钮（含中央播放按钮）必须就地拦截 Tapped，否则点击会冒泡到舞台，
@@ -78,6 +79,9 @@ public sealed partial class ShortPage : Page, IDisposable
 
         return _player;
     }
+
+    /// <summary>按最新目录范围重新载入候选并起播；页面卸载后再次调用会现场重建播放器。</summary>
+    public Task RestartAsync() => ViewModel.StartAsync(_player ??= EnsurePlayer());
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {

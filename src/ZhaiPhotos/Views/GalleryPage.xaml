@@ -475,6 +475,8 @@
                             <VisualState.Setters>
                                 <Setter Target="SelectButton.Visibility"
                                         Value="Collapsed"/>
+                                <Setter Target="ShortClipButton.Visibility"
+                                        Value="Collapsed"/>
                                 <Setter Target="SlideShowButton.Visibility"
                                         Value="Collapsed"/>
                             </VisualState.Setters>
@@ -485,6 +487,8 @@
                             </VisualState.StateTriggers>
                             <VisualState.Setters>
                                 <Setter Target="SelectButton.Visibility"
+                                        Value="Collapsed"/>
+                                <Setter Target="ShortClipButton.Visibility"
                                         Value="Collapsed"/>
                                 <Setter Target="SlideShowButton.Visibility"
                                         Value="Collapsed"/>
@@ -514,6 +518,17 @@
                                       Glyph="&#xE73A;"/>
                             <TextBlock Text="选择"/>
                         </StackPanel>
+                    </Button>
+
+                    <Button
+                        x:Name="ShortClipButton"
+                        AutomationProperties.Name="播放片段"
+                        Click="OnShortClipClick"
+                        IsEnabled="{x:Bind HasItems, Mode=OneWay}"
+                        Style="{StaticResource ToolBarButtonStyle}"
+                        ToolTipService.ToolTip="播放片段">
+                        <FontIcon FontSize="16"
+                                  Glyph="&#xE714;"/>
                     </Button>
 
                     <Button
@@ -1037,5 +1052,30 @@
                 </Button>
             </StackPanel>
         </Border>
+
+        <!-- 页内片段播放覆盖层：跨三行占满整页，遮住页头与工具栏；z 序最高，
+             左上角返回按钮用于退出播放恢复列表。播放器由外壳把 ShortPage 实例挂到
+             ShortClipHost，卸载时自然触发其 Dispose 释放解码器。 -->
+        <Grid
+            x:Name="ShortClipOverlay"
+            Grid.Row="0"
+            Grid.RowSpan="3"
+            Background="Black"
+            Visibility="Collapsed">
+            <Border
+                x:Name="ShortClipHost"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"/>
+            <Button
+                x:Name="ShortClipBackButton"
+                Margin="16"
+                Padding="12,8"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                AutomationProperties.Name="返回列表"
+                Click="OnExitShortClipClick"
+                Content="返回"
+                CornerRadius="4"/>
+        </Grid>
     </Grid>
 </Page>

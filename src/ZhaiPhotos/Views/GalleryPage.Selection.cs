@@ -498,6 +498,12 @@ public sealed partial class GalleryPage
     /// </remarks>
     private void OnGalleryPageKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        // 内容区正在播放片段：方向键/DEL 由短片页的加速器处理，图库快捷键一律让位。
+        if (IsShortClipPlaying)
+        {
+            return;
+        }
+
         if (e.Key == VirtualKey.F5 && !e.Handled)
         {
             e.Handled = true;

@@ -1,7 +1,7 @@
 /**
  * 主窗口代码后置——窗口外壳与主题（partial）。
- * 职责：根布局加载后的初始装配（焦点、缩放比、logo）、DPI 变化跟进、标题栏 Passthrough
- *      区域注册、系统标题栏按钮配色，以及设置变更向各视图模型与页面的分发。
+ * 职责：根布局加载后的初始装配（焦点、缩放比、logo、左栏滚动条模式）、DPI 变化跟进、
+ *      标题栏 Passthrough 区域注册、系统标题栏按钮配色，以及设置变更向各视图模型与页面的分发。
  * 复用约定：设置回流统一入口为 ApplySettings（外壳与设置页两条广播链路共用）；
  *          主题映射统一在 App.MapTheme，悬停画刷刷新走 App.ApplyButtonHoverBrushes。
  * 关键约束：Passthrough 矩形为物理像素，须按 RasterizationScale 换算，布局与窗口状态
@@ -13,6 +13,9 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.Graphics;
@@ -47,6 +50,7 @@ public sealed partial class MainWindow
         RootGrid.XamlRoot.Changed += OnXamlRootChanged;
         SyncThumbnailScale();
         UpdateLogoImage();
+        ApplyPaneScrollBarMode();
         TryStartPostStartupMaintenance();
         DismissStartupOverlayWhenIdle();
         ScheduleStartupInitializationAfterFirstFrame();
@@ -102,6 +106,57 @@ public sealed partial class MainWindow
         {
             DecodePixelWidth = Math.Min(decodeWidth, LogoSourceSize)
         };
+    }
+
+    /// <summary>
+    /// 让左栏菜单滚动条保持默认细样式，并在指针进入整个列表时显示、离开列表时隐藏。
+    /// </summary>
+    /// <remarks>
+    /// ScrollViewer 维持 Auto 以沿用模板自带的细滚动条；显隐只通过模板内 VerticalScrollBar
+    /// 的不透明度控制，不用 Disabled/Auto 切换，避免滚动条外观被改变。
+    /// 只处理左栏菜单的滚动条，不触碰页面内容区各自的滚动条——那些由所属页面自行管理。
+    /// NavigationView 模板在首帧才完成，故必须由 RootGrid.Loaded 触发，不能放在构造函数。
+    /// </remarks>
+    private void ApplyPaneScrollBarMode()
+    {
+        if (FindDescendantByName<ScrollViewer>(NavigationViewControl, "MenuItemsScrollViewer") is not { } viewer)
+        {
+            return;
+        }
+
+        viewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        viewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+
+        if (FindDescendantByName<ScrollBar>(viewer, "VerticalScrollBar") is not { } scrollBar)
+        {
+            return;
+        }
+
+        scrollBar.Opacity = 0;
+        viewer.PointerEntered += (_, _) => scrollBar.Opacity = 1;
+        viewer.PointerExited += (_, _) => scrollBar.Opacity = 0;
+    }
+
+    /// <summary>按名称深度优先查找指定类型的后代，找不到返回 null。</summary>
+    private static T? FindDescendantByName<T>(DependencyObject root, string name)
+        where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T typed && typed is FrameworkElement { Name: var elementName } && elementName == name)
+            {
+                return typed;
+            }
+
+            if (FindDescendantByName<T>(child, name) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => SyncThumbnailScale();
@@ -229,12 +284,17 @@ public sealed partial class MainWindow
         var rects = new List<RectInt32>();
 
         // 播放态下标题栏行由播放器页接管：放行其顶栏内的交互控件（返回按钮）；
-        // 常态放行搜索框与设置按钮。被隐藏的一侧 ActualWidth 为 0、会被下方跳过，
-        // 故按状态二选一即可，无需合并集合。
+        // 片段沉浸态下图库内播放的返回按钮落在标题栏行，同样需放行；
+        // 常态放行搜索框与设置按钮；展开态的导航折叠按钮位于标题栏行，需一并放行，
+        // 收起态它落到内容区则无需放行。被隐藏的一侧 ActualWidth 为 0、会被下方跳过。
         IEnumerable<FrameworkElement> elements = IsViewerVisible
             && VideoHost.Content is VideoPlayerPage videoPage
                 ? videoPage.TitleBarInteractiveElements
-                : [SearchBox, SettingsButton];
+                : _isShortClipImmersive && _galleryPage is { IsShortClipPlaying: true } gallery
+                    ? gallery.ShortClipTitleBarElements
+                    : _isPaneOpen
+                        ? [PaneToggleButton, SearchBox, SettingsButton]
+                        : [SearchBox, SettingsButton];
 
         foreach (var element in elements)
         {
@@ -336,6 +396,7 @@ public sealed partial class MainWindow
         }
 
         var useLightForeground = IsViewerVisible
+            || _isShortClipImmersive
             || (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark;
         var foreground = useLightForeground ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
 

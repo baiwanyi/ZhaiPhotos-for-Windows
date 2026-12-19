@@ -1,7 +1,7 @@
 /**
  * 图库页代码后置——工具栏菜单（partial）。
  * 职责：排序/筛选/显示与大小三个下拉菜单的重建与点击、工具栏「更多」与选择「更多」菜单
- *      的自适应补齐、幻灯片放映入口、删除通知条的取消与关闭。
+ *      的自适应补齐、短片播放与幻灯片放映入口、删除通知条的取消与关闭。
  * 复用约定：菜单每次 Opening 时按当前状态整棵重建（RebuildMenu），勾选态天然最新，
  *          无需维护菜单项引用反向同步；视图与尺寸变更统一经 _shell.SaveSettingsAsync
  *          持久化并广播，本页面不直接写设置。
@@ -29,7 +29,15 @@ public sealed partial class GalleryPage
     private const string FilterGlyph = "\uE71C";
     private const string ViewModeGlyph = "\uECA5";
     private const string SlideShowGlyph = "\uE786";
+    private const string ShortClipGlyph = "\uE714";
     private const string SelectGlyph = "\uE73A";
+
+    /// <summary>是否正在内容区播放片段；播放期间屏蔽图库快捷键，避免与短片操作冲突。</summary>
+    internal bool IsShortClipPlaying { get; private set; }
+
+    /// <summary>页内片段播放的返回按钮：沉浸态下落在标题栏行，由外壳登记为 Passthrough 才可点击。</summary>
+    internal IReadOnlyList<FrameworkElement> ShortClipTitleBarElements => [ShortClipBackButton];
+
     private const string SelectAllGlyph = "\uE8B3";
     private const string ClearGlyph = "\uE711";
 
@@ -77,6 +85,50 @@ public sealed partial class GalleryPage
 
     private MediaSortKey _sortKey = MediaSortKey.ModifiedDate;
     private SortDirection _sortDirection = SortDirection.Descending;
+
+    /// <summary>工具栏「播放片段」：在当前图库内容区以内嵌播放器播放当前列表的视频。</summary>
+    private void OnShortClipClick(object sender, RoutedEventArgs e) => EnterShortClipMode();
+
+    /// <summary>进入页内片段播放：把当前列表的视频注入短片播放器并显示覆盖层。</summary>
+    /// <remarks>当前列表已按目录/收藏/分类过滤，直接以其条目为候选，无需再按范围查询仓储。</remarks>
+    private void EnterShortClipMode()
+    {
+        var items = ViewModel.Items
+            .Where(vm => !vm.IsLocalMissing && vm.Item.Kind == MediaKind.Video)
+            .Select(vm => vm.Item)
+            .ToList();
+
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        AttachShortClip(Owner.PrepareGalleryShortClip(items));
+    }
+
+    /// <summary>左上角返回：退出页内播放，卸载播放器并恢复列表。</summary>
+    private void OnExitShortClipClick(object sender, RoutedEventArgs e) => Owner.ExitGalleryShortClip();
+
+    /// <summary>外壳挂载页内播放器并显示覆盖层。</summary>
+    internal void AttachShortClip(ShortPage shortPage)
+    {
+        ShortClipHost.Child = shortPage;
+        ShortClipOverlay.Visibility = Visibility.Visible;
+        IsShortClipPlaying = true;
+        ShortClipBackButton.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>外壳退出页内播放时同步摘除播放器并隐藏覆盖层。</summary>
+    internal void DetachShortClip()
+    {
+        if (ShortClipHost.Child is not null)
+        {
+            ShortClipHost.Child = null;
+        }
+
+        ShortClipOverlay.Visibility = Visibility.Collapsed;
+        IsShortClipPlaying = false;
+    }
 
     /// <summary>从选中项（或首个条目）开始幻灯片放映：由外壳打开放映窗口接管；
     /// 视频是否参与放映由设置决定，起点为视频且被过滤时放映视图模型会回落到首个条目。</summary>
@@ -293,6 +345,13 @@ public sealed partial class GalleryPage
         if (SelectButton.Visibility == Visibility.Collapsed)
         {
             flyout.Items.Add(CreateMenuItem("选择", SelectGlyph, OnSelectClick));
+        }
+
+        if (ShortClipButton.Visibility == Visibility.Collapsed)
+        {
+            var shortClip = CreateMenuItem("播放片段", ShortClipGlyph, OnShortClipClick);
+            shortClip.IsEnabled = HasItems;
+            flyout.Items.Add(shortClip);
         }
 
         if (SlideShowButton.Visibility == Visibility.Collapsed)

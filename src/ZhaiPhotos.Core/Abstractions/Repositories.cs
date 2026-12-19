@@ -179,6 +179,15 @@ public interface ILibraryFolderRepository
         long id,
         DateTimeOffset scannedUtc,
         CancellationToken cancellationToken = default);
+
+    /// <summary>更新扫描源的展示名称；磁盘路径不变。</summary>
+    /// <param name="id">扫描源主键。</param>
+    /// <param name="displayName">新的展示名称。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task UpdateDisplayNameAsync(
+        long id,
+        string displayName,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>音乐曲目仓储。</summary>

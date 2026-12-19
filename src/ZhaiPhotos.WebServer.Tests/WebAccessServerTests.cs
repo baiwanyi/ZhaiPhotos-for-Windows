@@ -1161,5 +1161,9 @@ public sealed class WebAccessServerTests
         public Task UpdateLastScanAsync(
             long id, DateTimeOffset scannedUtc, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task UpdateDisplayNameAsync(
+            long id, string displayName, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 }
